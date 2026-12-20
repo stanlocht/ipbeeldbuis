@@ -639,6 +639,19 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn hint_lines_wrap_instead_of_truncating() {
+        let items = ["Enter play", "c cast", "q quit"];
+        assert_eq!(hint_lines(&items, 200).len(), 1);
+        let narrow = hint_lines(&items, 20);
+        assert!(narrow.len() > 1);
+        let text: String = narrow
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect();
+        assert!(text.contains("cast") && text.contains("quit"));
+    }
+
     // ── ContentFilter ────────────────────────────────────────────────────────
 
     #[test]
@@ -976,6 +989,40 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+/// Pack "key label" hints into as few centered lines as fit `width`,
+/// instead of cutting them off on narrow terminals. Keys are highlighted.
+pub(crate) fn hint_lines(items: &[&str], width: u16) -> Vec<Line<'static>> {
+    const GAP: usize = 3;
+    let width = (width as usize).max(10);
+    let mut rows: Vec<Vec<&str>> = vec![Vec::new()];
+    let mut used = 0;
+    for item in items {
+        let w = item.chars().count();
+        let row = rows.last_mut().expect("non-empty");
+        if !row.is_empty() && used + GAP + w > width {
+            rows.push(vec![item]);
+            used = w;
+        } else {
+            used += if row.is_empty() { w } else { GAP + w };
+            row.push(item);
+        }
+    }
+    rows.into_iter()
+        .map(|row| {
+            let mut spans = Vec::new();
+            for (i, item) in row.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(" ".repeat(GAP)));
+                }
+                let (key, label) = item.split_once(' ').unwrap_or((item, ""));
+                spans.push(Span::styled(key.to_string(), Style::default().fg(ACCENT)));
+                spans.push(Span::styled(format!(" {label}"), Style::default().fg(DIM)));
+            }
+            Line::from(spans).alignment(Alignment::Center)
+        })
+        .collect()
+}
+
 /// A centered rect of at most `w`×`h` cells (shrinks on small terminals).
 pub(crate) fn centered_rect_abs(w: u16, h: u16, r: Rect) -> Rect {
     let w = w.min(r.width);
@@ -1269,6 +1316,34 @@ fn draw(f: &mut Frame, app: &mut AppState) {
 
     f.render_widget(Block::default().style(Style::default().bg(BG)), area);
 
+    let hint_items: &[&str] = if app.search_mode {
+        &["↑↓ navigate", "Esc clear", "Enter confirm"]
+    } else if app.cast_status.is_some() {
+        &[
+            "↑↓/jk navigate",
+            "←→/hl tabs",
+            "/ search",
+            "c cast control",
+            "s settings",
+            "Enter play locally",
+            "q quit",
+        ]
+    } else {
+        &[
+            "↑↓/jk navigate",
+            "←→/hl tabs",
+            "/ search",
+            "Enter play",
+            "c cast",
+            "t content",
+            "e epg",
+            "s settings/playlists",
+            "a add playlist",
+            "q quit",
+        ]
+    };
+    let hints = hint_lines(hint_items, area.width);
+
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1276,7 +1351,7 @@ fn draw(f: &mut Frame, app: &mut AppState) {
             Constraint::Length(2),
             Constraint::Length(3),
             Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Length(hints.len() as u16),
         ])
         .split(area);
 
@@ -1454,17 +1529,8 @@ fn draw(f: &mut Frame, app: &mut AppState) {
     );
 
     // Keybinding hints
-    let hints = if app.search_mode {
-        " ↑↓ navigate   Esc clear   Enter confirm"
-    } else if app.cast_status.is_some() {
-        " ↑↓/jk navigate   ←→/hl tabs   / search   c cast control   s settings   Enter play locally   q quit"
-    } else {
-        " ↑↓/jk navigate   ←→/hl tabs   / search   t content   e epg   c cast   s settings/playlists   a add playlist   Enter play   q quit"
-    };
     f.render_widget(
-        Paragraph::new(hints)
-            .style(Style::default().fg(DIM).bg(BG))
-            .alignment(Alignment::Center),
+        Paragraph::new(hints).style(Style::default().bg(BG)),
         layout[4],
     );
 }

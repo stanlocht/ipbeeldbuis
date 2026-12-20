@@ -121,6 +121,18 @@ you can retry, fix the URL in settings, or quit.
 
 ---
 
+## Chromecast
+
+Press `c` on a channel. ipbeeldbuis looks for Chromecasts on your network for a few
+seconds, lets you pick one if there are several, and sends the stream to it. While
+casting, `c` opens Pause / Resume / Stop, and `Enter` still plays locally in mpv.
+
+The Chromecast fetches the stream itself, so it must be able to reach your provider.
+HLS (`.m3u8`) streams work best. Raw MPEG-TS streams (`.ts`, common for Xtream live
+channels) aren't supported by the Chromecast and are refused.
+
+---
+
 ## EPG
 
 If your M3U playlist includes an EPG URL in its header (`url-tvg="..."`), the EPG is loaded automatically. You can also set or override the EPG URL per playlist in the settings screen (`s`).

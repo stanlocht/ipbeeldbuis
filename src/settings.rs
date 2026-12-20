@@ -530,13 +530,27 @@ fn draw_settings(f: &mut Frame, cfg: &Config, st: &mut State) {
     let area = f.area();
     f.render_widget(Block::default().style(Style::default().bg(BG)), area);
 
+    let hints = crate::ui::hint_lines(
+        &[
+            "↑↓ select",
+            "Enter open",
+            "a add",
+            "e edit",
+            "d delete",
+            "D set default",
+            "r re-download",
+            "v show/hide passwords",
+            "Esc back",
+        ],
+        area.width,
+    );
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(hints.len() as u16),
         ])
         .split(area);
 
@@ -683,14 +697,7 @@ fn draw_settings(f: &mut Frame, cfg: &Config, st: &mut State) {
     };
     f.render_widget(Paragraph::new(status).wrap(Wrap { trim: true }), layout[2]);
 
-    f.render_widget(
-        Paragraph::new(
-            " ↑↓ select   Enter open   a add   e edit   d delete   D set default   r re-download   v show/hide passwords   Esc back",
-        )
-        .style(Style::default().fg(DIM))
-        .alignment(Alignment::Center),
-        layout[3],
-    );
+    f.render_widget(Paragraph::new(hints), layout[3]);
 
     if let Mode::Form(form) = &st.mode {
         draw_form(f, form, st.reveal);
