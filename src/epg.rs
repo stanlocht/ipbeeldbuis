@@ -171,22 +171,19 @@ pub fn parse_xmltv(xml: &str) -> Result<EpgData> {
             Ok(Event::End(ref e)) => match e.name().as_ref() {
                 b"title" => in_title = false,
                 b"desc" => in_desc = false,
-                b"programme" => {
-                    if in_programme {
-                        if let (Some(ch), Some(title)) =
-                            (current_channel.take(), current_title.take())
-                            && current_start >= window_start
-                            && current_start <= window_end
-                        {
-                            data.entry(ch).or_default().push(Programme {
-                                title,
-                                desc: current_desc.take(),
-                                start: current_start,
-                                stop: current_stop,
-                            });
-                        }
-                        in_programme = false;
+                b"programme" if in_programme => {
+                    if let (Some(ch), Some(title)) = (current_channel.take(), current_title.take())
+                        && current_start >= window_start
+                        && current_start <= window_end
+                    {
+                        data.entry(ch).or_default().push(Programme {
+                            title,
+                            desc: current_desc.take(),
+                            start: current_start,
+                            stop: current_stop,
+                        });
                     }
+                    in_programme = false;
                 }
                 _ => {}
             },
@@ -248,6 +245,10 @@ pub fn now_and_next<'a>(
         .or_else(|| progs.iter().find(|p| p.start > now));
 
     (now_prog, next_prog)
+}
+
+pub fn remove_cached(url: &str) {
+    let _ = std::fs::remove_file(epg_cache_path(url));
 }
 
 pub fn load(url: &str) -> Option<EpgData> {

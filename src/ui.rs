@@ -1,9 +1,11 @@
-use crate::cache::PlaylistEntry;
 use crate::epg::{self, EpgData};
 use crate::m3u::{Channel, ContentType};
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -22,13 +24,17 @@ pub type Term = Terminal<CrosstermBackend<Stdout>>;
 pub fn setup_terminal() -> Result<Term> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     Ok(Terminal::new(CrosstermBackend::new(stdout))?)
 }
 
 pub fn restore_terminal(terminal: &mut Term) {
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
 }
 
 pub fn splash(terminal: &mut Term) -> Result<()> {
@@ -115,11 +121,11 @@ pub fn splash(terminal: &mut Term) -> Result<()> {
     Ok(())
 }
 
-const ACCENT: Color = Color::Rgb(120, 200, 255);
-const DIM: Color = Color::Rgb(100, 100, 120);
-const GROUP_COLOR: Color = Color::Rgb(180, 140, 255);
-const BG: Color = Color::Rgb(10, 10, 18);
-const HIGHLIGHT_BG: Color = Color::Rgb(25, 40, 65);
+pub(crate) const ACCENT: Color = Color::Rgb(120, 200, 255);
+pub(crate) const DIM: Color = Color::Rgb(100, 100, 120);
+pub(crate) const GROUP_COLOR: Color = Color::Rgb(180, 140, 255);
+pub(crate) const BG: Color = Color::Rgb(10, 10, 18);
+pub(crate) const HIGHLIGHT_BG: Color = Color::Rgb(25, 40, 65);
 const PURPLE: Color = Color::Rgb(180, 100, 255);
 
 #[allow(dead_code)]
@@ -186,7 +192,7 @@ impl ContentFilter {
 
 // ─── Main app state ───────────────────────────────────────────────────────────
 
-struct AppState<'a> {
+pub struct AppState<'a> {
     all_channels: &'a [Channel],
     epg: Option<&'a EpgData>,
     epg_visible: bool,
@@ -198,11 +204,15 @@ struct AppState<'a> {
     search: String,
     search_mode: bool,
     content_filter: ContentFilter,
-    cast_status: Option<String>,
+    pub cast_status: Option<String>,
+    /// Name of the loaded playlist, shown in the title bar.
+    pub playlist_name: String,
+    /// One-off message for the title bar (e.g. "offline, using cached copy").
+    pub notice: Option<String>,
 }
 
 impl<'a> AppState<'a> {
-    fn new(channels: &'a [Channel], epg: Option<&'a EpgData>) -> Self {
+    pub fn new(channels: &'a [Channel], epg: Option<&'a EpgData>) -> Self {
         let epg_visible = epg.is_some();
         let mut state = Self {
             all_channels: channels,
@@ -217,6 +227,8 @@ impl<'a> AppState<'a> {
             search_mode: false,
             content_filter: ContentFilter::All,
             cast_status: None,
+            playlist_name: String::new(),
+            notice: None,
         };
         state.rebuild_groups();
         state
@@ -312,22 +324,26 @@ impl<'a> AppState<'a> {
 
 // ─── Main TUI entry point ─────────────────────────────────────────────────────
 
-pub fn run(
-    terminal: &mut Term,
-    channels: &[Channel],
-    epg: Option<&EpgData>,
-    cast_status: Option<String>,
-) -> Result<Action> {
-    let mut app = AppState::new(channels, epg);
-    app.cast_status = cast_status;
-    event_loop(terminal, &mut app)
-}
-
-fn event_loop(terminal: &mut Term, app: &mut AppState) -> Result<Action> {
+/// Show the channel list until the user picks an action. The state (tab,
+/// search, selection) lives in `app`, so it survives playing a stream.
+pub fn run(terminal: &mut Term, app: &mut AppState) -> Result<Action> {
     loop {
         terminal.draw(|f| draw(f, app))?;
 
-        if let Event::Key(key) = event::read()? {
+        let ev = event::read()?;
+        if let Event::Paste(text) = &ev
+            && app.search_mode
+        {
+            app.search.push_str(text.trim());
+            app.refresh_filter();
+            continue;
+        }
+        if let Event::Key(key) = ev {
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            // Any key dismisses a one-off notice.
+            app.notice = None;
             if app.search_mode {
                 match key.code {
                     KeyCode::Esc => {
@@ -392,216 +408,9 @@ fn event_loop(terminal: &mut Term, app: &mut AppState) -> Result<Action> {
     }
 }
 
-// ─── Settings TUI ─────────────────────────────────────────────────────────────
-
-struct SettingsState {
-    selected: usize,
-    editing_epg: bool,
-    edit_buf: String,
-}
-
-pub fn run_settings(terminal: &mut Term, playlists: &mut Vec<PlaylistEntry>) -> Result<()> {
-    settings_loop(terminal, playlists)
-}
-
-fn settings_loop(terminal: &mut Term, playlists: &mut Vec<PlaylistEntry>) -> Result<()> {
-    let mut state = SettingsState {
-        selected: 0,
-        editing_epg: false,
-        edit_buf: String::new(),
-    };
-
-    loop {
-        terminal.draw(|f| draw_settings(f, playlists, &state))?;
-
-        if let Event::Key(key) = event::read()? {
-            if state.editing_epg {
-                match key.code {
-                    KeyCode::Esc => {
-                        state.editing_epg = false;
-                        state.edit_buf.clear();
-                    }
-                    KeyCode::Backspace => {
-                        state.edit_buf.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        state.edit_buf.push(c);
-                    }
-                    KeyCode::Enter => {
-                        if let Some(entry) = playlists.get_mut(state.selected) {
-                            let val = state.edit_buf.trim().to_string();
-                            entry.epg_url = if val.is_empty() { None } else { Some(val) };
-                        }
-                        state.editing_epg = false;
-                        state.edit_buf.clear();
-                    }
-                    _ => {}
-                }
-            } else {
-                match (key.modifiers, key.code) {
-                    (_, KeyCode::Char('q')) | (_, KeyCode::Esc) => return Ok(()),
-                    (KeyModifiers::CONTROL, KeyCode::Char('c')) => return Ok(()),
-                    (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
-                        if !playlists.is_empty() {
-                            state.selected =
-                                (state.selected + 1).min(playlists.len().saturating_sub(1));
-                        }
-                    }
-                    (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
-                        state.selected = state.selected.saturating_sub(1);
-                    }
-                    (_, KeyCode::Char('e')) | (_, KeyCode::Enter) => {
-                        if let Some(entry) = playlists.get(state.selected) {
-                            state.edit_buf = entry.epg_url.clone().unwrap_or_default();
-                            state.editing_epg = true;
-                        }
-                    }
-                    (_, KeyCode::Char('d')) => {
-                        if !playlists.is_empty() {
-                            playlists.remove(state.selected);
-                            if state.selected > 0 && state.selected >= playlists.len() {
-                                state.selected -= 1;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-fn draw_settings(f: &mut Frame, playlists: &[PlaylistEntry], state: &SettingsState) {
-    let area = f.area();
-    f.render_widget(Block::default().style(Style::default().bg(BG)), area);
-
-    let constraints: Vec<Constraint> = if state.editing_epg {
-        vec![
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ]
-    } else {
-        vec![
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(1),
-        ]
-    };
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area);
-
-    // Title
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " Settings",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" — Playlists", Style::default().fg(DIM)),
-        ]))
-        .style(Style::default().bg(BG)),
-        layout[0],
-    );
-
-    // Playlist list
-    let inner_w = area.width.saturating_sub(8) as usize;
-    let mut lines: Vec<Line> = vec![Line::raw("")];
-
-    if playlists.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No saved playlists.",
-            Style::default().fg(DIM),
-        )));
-    } else {
-        for (i, entry) in playlists.iter().enumerate() {
-            let is_sel = i == state.selected;
-            let bg = if is_sel { HIGHLIGHT_BG } else { BG };
-            let prefix = if is_sel { "▶ " } else { "  " };
-
-            lines.push(Line::from(vec![Span::styled(
-                format!("  {prefix}{}", entry.name),
-                if is_sel {
-                    Style::default()
-                        .fg(ACCENT)
-                        .add_modifier(Modifier::BOLD)
-                        .bg(bg)
-                } else {
-                    Style::default().fg(Color::White).bg(bg)
-                },
-            )]));
-            lines.push(Line::from(vec![
-                Span::styled("    URL  ", Style::default().fg(DIM).bg(bg)),
-                Span::styled(
-                    truncate(&entry.url, inner_w),
-                    Style::default().fg(Color::White).bg(bg),
-                ),
-            ]));
-            let (epg_text, epg_color) = match &entry.epg_url {
-                Some(u) => (truncate(u, inner_w), Color::White),
-                None => ("(from M3U header, or none)".to_string(), DIM),
-            };
-            lines.push(Line::from(vec![
-                Span::styled("    EPG  ", Style::default().fg(DIM).bg(bg)),
-                Span::styled(epg_text, Style::default().fg(epg_color).bg(bg)),
-            ]));
-            lines.push(Line::raw(""));
-        }
-    }
-
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(DIM))
-                .style(Style::default().bg(BG))
-                .title(Span::styled(" Playlists ", Style::default().fg(ACCENT))),
-        ),
-        layout[1],
-    );
-
-    // Edit bar (only when editing EPG URL)
-    if state.editing_epg {
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("EPG URL: ", Style::default().fg(DIM)),
-                Span::styled(state.edit_buf.as_str(), Style::default().fg(Color::White)),
-                Span::styled("█", Style::default().fg(ACCENT)),
-            ]))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(ACCENT))
-                    .style(Style::default().bg(BG))
-                    .title(Span::styled(
-                        " Edit EPG URL — leave blank to clear ",
-                        Style::default().fg(DIM),
-                    )),
-            ),
-            layout[2],
-        );
-        f.render_widget(
-            Paragraph::new(" Enter save   Esc cancel")
-                .style(Style::default().fg(DIM).bg(BG))
-                .alignment(Alignment::Center),
-            layout[3],
-        );
-    } else {
-        f.render_widget(
-            Paragraph::new(" ↑↓/jk navigate   e/Enter edit EPG   d delete   Esc/q back")
-                .style(Style::default().fg(DIM).bg(BG))
-                .alignment(Alignment::Center),
-            layout[2],
-        );
-    }
-}
-
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-fn truncate(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
     } else {
@@ -1167,6 +976,111 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+/// A centered rect of at most `w`×`h` cells (shrinks on small terminals).
+pub(crate) fn centered_rect_abs(w: u16, h: u16, r: Rect) -> Rect {
+    let w = w.min(r.width);
+    let h = h.min(r.height);
+    Rect::new(r.x + (r.width - w) / 2, r.y + (r.height - h) / 2, w, h)
+}
+
+/// Draw a full-screen "loading…" message and return immediately.
+pub fn draw_loading(terminal: &mut Term, title: &str, detail: &str) -> Result<()> {
+    terminal.draw(|f| {
+        f.render_widget(Block::default().style(Style::default().bg(BG)), f.area());
+        let area = centered_rect_abs(70, 5, f.area());
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    title,
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(detail, Style::default().fg(DIM))),
+            ])
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(DIM))
+                    .style(Style::default().bg(BG)),
+            ),
+            area,
+        );
+    })?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LoadErrorChoice {
+    Retry,
+    Settings,
+    Quit,
+}
+
+/// Explain why a playlist could not be opened and ask what to do next.
+pub fn run_load_error(terminal: &mut Term, title: &str, message: &str) -> Result<LoadErrorChoice> {
+    loop {
+        terminal.draw(|f| {
+            f.render_widget(Block::default().style(Style::default().bg(BG)), f.area());
+            let area = centered_rect_abs(80, 12, f.area());
+            f.render_widget(Clear, area);
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::raw(""),
+                    Line::from(Span::styled(message, Style::default().fg(Color::White))),
+                    Line::raw(""),
+                    Line::from(vec![
+                        Span::styled(
+                            "r",
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" retry    ", Style::default().fg(DIM)),
+                        Span::styled(
+                            "s",
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            " settings (fix URL / pick another playlist)    ",
+                            Style::default().fg(DIM),
+                        ),
+                        Span::styled(
+                            "q",
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" quit", Style::default().fg(DIM)),
+                    ]),
+                ])
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Red))
+                        .style(Style::default().bg(BG))
+                        .title(Span::styled(
+                            format!(" {title} "),
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        )),
+                ),
+                area,
+            );
+        })?;
+        if let Event::Key(key) = event::read()? {
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            match (key.modifiers, key.code) {
+                (_, KeyCode::Char('r')) | (_, KeyCode::Enter) => return Ok(LoadErrorChoice::Retry),
+                (_, KeyCode::Char('s')) => return Ok(LoadErrorChoice::Settings),
+                (KeyModifiers::CONTROL, KeyCode::Char('c'))
+                | (_, KeyCode::Char('q'))
+                | (_, KeyCode::Esc) => return Ok(LoadErrorChoice::Quit),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Draw a "Searching for Cast devices..." overlay and return immediately.
 pub fn draw_cast_searching(terminal: &mut Term) -> Result<()> {
     terminal.draw(|f| {
@@ -1375,6 +1289,14 @@ fn draw(f: &mut Frame, app: &mut AppState) {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
+            if app.playlist_name.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", app.playlist_name)
+            },
+            Style::default().fg(Color::White),
+        ),
+        Span::styled(
             format!("  [{}]", app.content_filter.label()),
             Style::default().fg(GROUP_COLOR),
         ),
@@ -1387,6 +1309,12 @@ fn draw(f: &mut Frame, app: &mut AppState) {
         title_spans.push(Span::styled(
             format!("  {status}"),
             Style::default().fg(ACCENT),
+        ));
+    }
+    if let Some(ref notice) = app.notice {
+        title_spans.push(Span::styled(
+            format!("  ⚠ {notice}"),
+            Style::default().fg(Color::Rgb(255, 190, 90)),
         ));
     }
     f.render_widget(
@@ -1529,9 +1457,9 @@ fn draw(f: &mut Frame, app: &mut AppState) {
     let hints = if app.search_mode {
         " ↑↓ navigate   Esc clear   Enter confirm"
     } else if app.cast_status.is_some() {
-        " ↑↓/jk navigate   ←→/hl tabs   / search   c cast control   Enter play locally   q quit"
+        " ↑↓/jk navigate   ←→/hl tabs   / search   c cast control   s settings   Enter play locally   q quit"
     } else {
-        " ↑↓/jk navigate   ←→/hl tabs   / search   t content   e epg   c cast   s settings   a add   Enter play   q quit"
+        " ↑↓/jk navigate   ←→/hl tabs   / search   t content   e epg   c cast   s settings/playlists   a add playlist   Enter play   q quit"
     };
     f.render_widget(
         Paragraph::new(hints)
