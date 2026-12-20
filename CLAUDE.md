@@ -27,4 +27,4 @@ cargo run -- --file /path/to/playlist.m3u
 - [x] Ratatui TUI with search + category tabs
 - [x] mpv launcher
 - [x] Local cache with ETag refresh
-- [ ] Chromecast casting (planned)
+- [x] Chromecast casting (stream + codec check, Xtream HLS, account connection check)

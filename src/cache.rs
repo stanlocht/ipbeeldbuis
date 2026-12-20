@@ -40,6 +40,32 @@ pub fn is_remote(source: &str) -> bool {
     source.starts_with("http://") || source.starts_with("https://")
 }
 
+pub fn cast_log_path() -> PathBuf {
+    cache_dir().join("cast.log")
+}
+
+/// Append a cast attempt to the cast log (kept under ~1 MB).
+pub fn append_cast_log(lines: &[String]) {
+    use std::io::Write;
+    let path = cast_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        for line in lines {
+            let _ = writeln!(f, "{line}");
+        }
+        let _ = writeln!(f);
+    }
+}
+
 pub fn needs_refresh(entry: &PlaylistEntry) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

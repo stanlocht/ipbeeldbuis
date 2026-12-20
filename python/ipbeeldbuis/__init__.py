@@ -23,7 +23,7 @@ def _version() -> str:
 
         return version("ipbeeldbuis")
     except Exception:
-        return "0.3.0"
+        return "0.4.0"
 
 
 VERSION = _version()

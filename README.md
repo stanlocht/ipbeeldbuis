@@ -123,13 +123,46 @@ you can retry, fix the URL in settings, or quit.
 
 ## Chromecast
 
-Press `c` on a channel. ipbeeldbuis looks for Chromecasts on your network for a few
-seconds, lets you pick one if there are several, and sends the stream to it. While
-casting, `c` opens Pause / Resume / Stop, and `Enter` still plays locally in mpv.
+Press `c` on a channel. ipbeeldbuis first checks the stream, then looks for
+Chromecasts on your network, sends the stream and waits until the Chromecast actually
+starts playing. If it doesn't, you get the reason. While casting, `c` opens
+Pause / Resume / Stop, and `Enter` still plays locally in mpv.
 
-The Chromecast fetches the stream itself, so it must be able to reach your provider.
-HLS (`.m3u8`) streams work best. Raw MPEG-TS streams (`.ts`, common for Xtream live
-channels) aren't supported by the Chromecast and are refused.
+The Chromecast fetches the stream itself and uses its built-in player, which has limits.
+ipbeeldbuis works around the common IPTV problems:
+
+| Stream | What happens |
+|--------|--------------|
+| HLS (`.m3u8`) | casts; if the provider redirects without CORS headers (which blocks the Chromecast), the redirected address is cast instead |
+| Raw MPEG-TS from an Xtream provider (`…/user/pass/123` or `.ts`) | the provider's HLS version (`/live/user/pass/123.m3u8`) is used |
+| Other raw MPEG-TS | can't be cast |
+| MP4 / WebM | casts |
+| MKV | only with Chromecast-compatible codecs |
+
+The codecs matter too. Before casting, ipbeeldbuis reads them from the start of the stream
+(shown as `Codecs` in `cast --probe-only`) and warns you about ones your Chromecast can't play:
+
+| Codec | Plays on |
+|-------|----------|
+| H.264 up to 1080p, AAC or MP3 audio | every Chromecast |
+| H.265/HEVC, or anything 4K (often "UHD" channels) | only Chromecast Ultra and Chromecast with Google TV |
+| Dolby (AC-3 / E-AC-3) as the only audio | only if your TV or receiver decodes Dolby |
+| MPEG-2 video, H.264 High 10 / 4:2:2 / 4:4:4 | no Chromecast |
+
+Xtream accounts often allow only one or two connections at a time. Before playing or
+casting, ipbeeldbuis asks your provider how many are in use and warns you when the account
+is full (for example when someone you share it with is watching).
+
+To see what happens with a specific channel:
+
+```bash
+ipbeeldbuis cast "NPO 1" --probe-only      # only check the stream
+ipbeeldbuis cast "NPO 1" --device living   # check, cast, and print every step
+ipbeeldbuis cast "NPO 1" --verbose          # …including every message from the Chromecast
+```
+
+Every cast attempt is also logged (passwords hidden) to `cast.log` in the cache folder
+(`ipbeeldbuis info` shows where).
 
 ---
 

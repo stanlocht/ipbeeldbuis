@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "ipbeeldbuis"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1106,6 +1106,7 @@ dependencies = [
  "ratatui",
  "reqwest",
  "rust_cast",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

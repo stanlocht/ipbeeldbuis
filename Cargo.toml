@@ -1,6 +1,6 @@
 [package]
 name = "ipbeeldbuis"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 
 [[bin]]
@@ -19,6 +19,8 @@ serde_json = "1"
 quick-xml = "0.39"
 flate2 = "1"
 rust_cast = "0.21"
+# Same version rust_cast uses; needed to open our own Chromecast connection.
+rustls = "0.23"
 mdns-sd = "0.18"
 
 [dev-dependencies]

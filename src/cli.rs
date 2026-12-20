@@ -52,6 +52,33 @@ pub enum Command {
     },
     /// Show where settings and cache are stored.
     Info,
+    /// Check a channel and cast it, printing every step (for debugging).
+    Cast(CastArgs),
+}
+
+#[derive(Args)]
+pub struct CastArgs {
+    /// Channel name (searched in the playlist) or a stream URL.
+    pub channel: String,
+    /// Playlist to search (number or name; default: the default playlist).
+    #[arg(short, long, value_name = "NUMBER_OR_NAME")]
+    pub playlist: Option<String>,
+    /// Chromecast to use (part of its name); needed when there are several.
+    #[arg(short, long)]
+    pub device: Option<String>,
+    /// Only check the stream, don't cast.
+    #[arg(long, conflicts_with = "no_probe")]
+    pub probe_only: bool,
+    /// Cast without checking the stream first (the check opens the stream,
+    /// which can use up a provider's one-connection limit).
+    #[arg(long)]
+    pub no_probe: bool,
+    /// Seconds to wait for the Chromecast to start playing.
+    #[arg(long, default_value_t = 30)]
+    pub timeout: u64,
+    /// Also print heartbeats and every other message from the Chromecast.
+    #[arg(short, long)]
+    pub verbose: bool,
 }
 
 #[derive(Subcommand)]
@@ -124,6 +151,7 @@ pub fn run_command(cmd: Command) -> Result<()> {
     match cmd {
         Command::Info => info(),
         Command::Playlist { action } => playlist(action),
+        Command::Cast(args) => cast(args),
     }
 }
 
@@ -143,6 +171,180 @@ fn info() -> Result<()> {
     }
     println!("Set IPBEELDBUIS_CONFIG_DIR to keep settings in another folder.");
     Ok(())
+}
+
+fn cast(args: CastArgs) -> Result<()> {
+    use crate::cast_probe;
+    use crate::chromecast::{self, CastOutcome};
+    use crate::redact::Redactor;
+
+    // Resolve the channel to a stream URL.
+    let (name, url, redactor, playlist_url) = if cache::is_remote(&args.channel) {
+        // A pasted stream URL: hide its password using its own shape and
+        // the secrets of every saved playlist (same account, other URL).
+        let cfg = Config::load().unwrap_or_default();
+        let redactor = Redactor::for_urls(
+            std::iter::once(args.channel.as_str())
+                .chain(cfg.playlists.iter().map(|p| p.url.as_str())),
+        );
+        let playlist_url = cfg
+            .default_index()
+            .map(|i| cfg.playlists[i].url.clone())
+            .unwrap_or_default();
+        (
+            redactor.url(&args.channel),
+            args.channel.clone(),
+            redactor,
+            playlist_url,
+        )
+    } else {
+        let cfg = Config::load()?;
+        let idx = match &args.playlist {
+            Some(id) => cfg.resolve(id)?,
+            None => cfg
+                .default_index()
+                .ok_or_else(|| anyhow::anyhow!("No saved playlists."))?,
+        };
+        let p = &cfg.playlists[idx];
+        let content = match cache::load_cached_m3u(&p.url) {
+            Some(c) if cache::is_remote(&p.url) => c,
+            _ => crate::m3u::fetch_or_read_raw(&p.url)?,
+        };
+        let channels = crate::m3u::parse(&content);
+        let query = args.channel.to_lowercase();
+        let exact: Vec<_> = channels
+            .iter()
+            .filter(|c| c.name.to_lowercase() == query)
+            .collect();
+        let found: Vec<_> = if exact.is_empty() {
+            channels
+                .iter()
+                .filter(|c| c.name.to_lowercase().contains(&query))
+                .collect()
+        } else {
+            exact
+        };
+        match found.as_slice() {
+            [] => bail!("No channel matching '{}' in '{}'.", args.channel, p.name),
+            [c] => (
+                c.name.clone(),
+                c.url.clone(),
+                Redactor::for_playlist(&p.url),
+                p.url.clone(),
+            ),
+            many => {
+                eprintln!("'{}' matches {} channels:", args.channel, many.len());
+                for c in many.iter().take(15) {
+                    eprintln!("  {}  [{}]", c.name, c.display_group());
+                }
+                bail!("Use the full channel name.");
+            }
+        }
+    };
+
+    let mut log = vec![format!("=== {name} (ipbeeldbuis cast)")];
+    let say = |line: String, log: &mut Vec<String>| {
+        println!("{line}");
+        log.push(line);
+    };
+
+    say(format!("Channel   {name}"), &mut log);
+    if let Some(account) = crate::xtream::account_for(&playlist_url, &url) {
+        match crate::xtream::connections(&account) {
+            Some(c) => {
+                say(
+                    format!("Account   {} of {} connections in use", c.active, c.max),
+                    &mut log,
+                );
+                if c.is_full() {
+                    say(
+                        format!("Warning   {}", crate::xtream::full_warning(c)),
+                        &mut log,
+                    );
+                }
+            }
+            None => say(
+                "Account   (provider didn't report connections)".into(),
+                &mut log,
+            ),
+        }
+    }
+    let (kind, cast_url) = if args.no_probe {
+        // Don't open the stream ourselves: some providers allow only one
+        // connection at a time, and our check could take the Chromecast's.
+        let kind = cast_probe::sniff(b"", None, &url);
+        say(
+            format!(
+                "Format    {} (from the URL; stream not checked)",
+                kind.label()
+            ),
+            &mut log,
+        );
+        (kind, url.clone())
+    } else {
+        println!("Checking the stream from this computer…");
+        let probe = cast_probe::probe_for_cast(&url);
+        for line in probe.report(&redactor) {
+            say(line, &mut log);
+        }
+        (probe.kind(), probe.cast_url().to_string())
+    };
+    if args.probe_only {
+        cache::append_cast_log(&log);
+        return Ok(());
+    }
+
+    println!("\nSearching for Chromecasts…");
+    let devices = chromecast::discover_devices(4);
+    let device = match &args.device {
+        Some(d) => {
+            let d = d.to_lowercase();
+            devices.iter().find(|x| x.name.to_lowercase().contains(&d))
+        }
+        None if devices.len() == 1 => devices.first(),
+        None => None,
+    };
+    let Some(device) = device else {
+        cache::append_cast_log(&log);
+        if devices.is_empty() {
+            bail!("No Chromecast found on this network.");
+        }
+        eprintln!("Chromecasts found:");
+        for d in &devices {
+            eprintln!("  {}  ({}:{})", d.name, d.addr, d.port);
+        }
+        bail!("Pick one with --device NAME.");
+    };
+
+    let result = chromecast::cast_and_watch(
+        device,
+        &cast_url,
+        &name,
+        kind,
+        std::time::Duration::from_secs(args.timeout),
+        args.verbose,
+        &mut |line| {
+            let line = redactor.text(line);
+            println!("{line}");
+            log.push(line);
+        },
+    );
+    if let Err(e) = &result {
+        log.push(format!("Error: {}", redactor.text(&format!("{e:#}"))));
+    }
+    cache::append_cast_log(&log);
+    println!("\nSaved to {}", cache::cast_log_path().display());
+    match result? {
+        (_, CastOutcome::Playing) => {
+            println!("Playing on {}.", device.name);
+            Ok(())
+        }
+        (_, CastOutcome::Failed(r)) => bail!("{}", redactor.text(&r)),
+        (_, CastOutcome::TimedOut(state)) => bail!(
+            "Not playing after {}s (Chromecast still {state}).",
+            args.timeout
+        ),
+    }
 }
 
 fn validate_source(url: &str) -> Result<()> {
@@ -390,6 +592,9 @@ mod tests {
             vec!["ipbeeldbuis", "playlist", "use", "x"],
             vec!["ipbeeldbuis", "playlist", "refresh"],
             vec!["ipbeeldbuis", "info"],
+            vec!["ipbeeldbuis", "cast", "NPO 1", "--probe-only"],
+            vec!["ipbeeldbuis", "cast", "NPO 1", "--no-probe", "-v"],
+            vec!["ipbeeldbuis", "cast", "http://h/x.m3u8", "-d", "living"],
         ] {
             assert!(Cli::try_parse_from(&args).is_ok(), "{args:?}");
         }

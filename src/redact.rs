@@ -105,6 +105,54 @@ pub fn redact_in_text(text: &str, url: &str) -> String {
     out
 }
 
+/// Hides the secrets of one playlist everywhere: in its channel URLs (e.g.
+/// Xtream's `http://host/<user>/<password>/123`, which `redact_url` can't
+/// recognise on its own) and in free text such as error messages.
+#[derive(Debug, Default, Clone)]
+pub struct Redactor {
+    secrets: Vec<String>,
+}
+
+impl Redactor {
+    pub fn for_playlist(playlist_url: &str) -> Self {
+        // Local paths can carry a query string too; give them a scheme so
+        // the URL parser looks at it.
+        let as_url = if playlist_url.contains("://") {
+            playlist_url.to_string()
+        } else {
+            format!("file://{playlist_url}")
+        };
+        let mut secrets: Vec<String> = secrets_in(&as_url)
+            .into_iter()
+            .filter(|s| s.len() >= 3)
+            .collect();
+        // Replace longer secrets first so one can't be a prefix of another.
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        Self { secrets }
+    }
+
+    /// A redactor that knows the secrets of all these URLs.
+    pub fn for_urls<'a>(urls: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut secrets: Vec<String> = urls
+            .into_iter()
+            .flat_map(|u| Self::for_playlist(u).secrets)
+            .collect();
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        Self { secrets }
+    }
+
+    pub fn text(&self, text: &str) -> String {
+        self.secrets
+            .iter()
+            .fold(text.to_string(), |acc, s| acc.replace(s.as_str(), MASK))
+    }
+
+    pub fn url(&self, url: &str) -> String {
+        self.text(&redact_url(url))
+    }
+}
+
 fn secrets_in(url: &str) -> Vec<String> {
     let redacted = redact_url(url);
     if redacted == url {
@@ -192,6 +240,36 @@ mod tests {
         assert_eq!(
             redact_url("http://h/a?password=x#frag"),
             "http://h/a?password=*****#frag"
+        );
+    }
+
+    #[test]
+    fn redactor_hides_playlist_password_in_channel_urls() {
+        let r = Redactor::for_playlist("http://h/get.php?username=stan&password=hunter2");
+        assert_eq!(
+            r.url("http://h:80/stan/hunter2/123"),
+            "http://h:80/stan/*****/123"
+        );
+    }
+
+    #[test]
+    fn redactor_for_stream_url_hides_its_own_password() {
+        let url = "http://h/live/stan/s3cretPw/1144337691.m3u8";
+        let r = Redactor::for_urls([url]);
+        assert!(!r.url(url).contains("s3cretPw"));
+        assert!(!r.text(&format!("Channel {url}")).contains("s3cretPw"));
+    }
+
+    #[test]
+    fn redactor_uses_saved_playlist_secrets_for_unknown_url_shapes() {
+        // `/user/pass/id` has no recognisable shape on its own.
+        let r = Redactor::for_urls([
+            "http://h/user/s3cretPw/123",
+            "http://h/get.php?username=user&password=s3cretPw",
+        ]);
+        assert_eq!(
+            r.url("http://h/user/s3cretPw/123"),
+            "http://h/user/*****/123"
         );
     }
 
