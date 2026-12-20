@@ -78,6 +78,8 @@ pub struct Probe {
     pub kind: Option<StreamKind>,
     pub error: Option<String>,
     pub hls: Option<HlsProbe>,
+    /// Set when this is the provider's HLS version of a raw-TS channel link.
+    pub hls_variant_of: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -228,6 +230,55 @@ pub fn probe(url: &str) -> Probe {
         p.hls = Some(probe_hls(&client, &f));
     }
     p
+}
+
+/// The HLS address of an Xtream live channel, for links that point at the
+/// raw MPEG-TS stream: `http://host/user/pass/123`, `…/123.ts` or
+/// `http://host/live/user/pass/123.ts` → `http://host/live/user/pass/123.m3u8`.
+pub fn xtream_hls_variant(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")? + 3;
+    let path_start = scheme_end + url[scheme_end..].find('/')?;
+    let base = &url[..path_start];
+    let path = url[path_start..].split(['?', '#']).next()?;
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let segs = match segs.first() {
+        Some(&"live") => &segs[1..],
+        _ => &segs[..],
+    };
+    let [user, pass, last] = segs else {
+        return None;
+    };
+    let (id, ext) = match last.rsplit_once('.') {
+        Some((id, ext)) => (id, Some(ext)),
+        None => (*last, None),
+    };
+    let reserved = ["movie", "series", "hls", "play", "timeshift", "live"];
+    if id.is_empty()
+        || !id.chars().all(|c| c.is_ascii_digit())
+        || !matches!(ext, None | Some("ts"))
+        || user.is_empty()
+        || pass.is_empty()
+        || reserved.contains(user)
+    {
+        return None;
+    }
+    Some(format!("{base}/live/{user}/{pass}/{id}.m3u8"))
+}
+
+/// Probe a channel for casting. For Xtream live links, the provider's HLS
+/// version is tried first: the Chromecast can't play raw MPEG-TS, and not
+/// opening the TS stream saves one of the account's connections.
+pub fn probe_for_cast(url: &str) -> Probe {
+    if let Some(alt) = xtream_hls_variant(url) {
+        let p = probe(&alt);
+        if p.error.is_none() && p.status.is_some_and(|s| s < 400) && p.kind() == StreamKind::Hls {
+            return Probe {
+                hls_variant_of: Some(url.to_string()),
+                ..p
+            };
+        }
+    }
+    probe(url)
 }
 
 fn probe_hls(client: &reqwest::blocking::Client, master: &Fetched) -> HlsProbe {
@@ -441,7 +492,12 @@ impl Probe {
 
     /// Human-readable report, with secrets hidden.
     pub fn report(&self, r: &Redactor) -> Vec<String> {
-        let mut out = vec![format!("Stream    {}", r.url(&self.url))];
+        let mut out = Vec::new();
+        if let Some(orig) = &self.hls_variant_of {
+            out.push(format!("Link      {}", r.url(orig)));
+            out.push("          raw TS link; using the provider's HLS version instead".into());
+        }
+        out.push(format!("Stream    {}", r.url(&self.url)));
         if self.final_url != self.url {
             let steps: Vec<String> = self
                 .redirects
@@ -656,6 +712,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.cast_url(), "http://a/x.m3u8");
+    }
+
+    #[test]
+    fn xtream_live_links_map_to_hls() {
+        for url in [
+            "http://h:8080/user/pass/123",
+            "http://h:8080/user/pass/123.ts",
+            "http://h:8080/live/user/pass/123.ts",
+            "http://h:8080/live/user/pass/123",
+        ] {
+            assert_eq!(
+                xtream_hls_variant(url).as_deref(),
+                Some("http://h:8080/live/user/pass/123.m3u8"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_live_links_have_no_hls_variant() {
+        for url in [
+            "http://h/live/user/pass/123.m3u8", // already HLS
+            "http://h/movie/user/pass/7.mp4",   // VOD
+            "http://h/series/user/pass/9.mkv",  // VOD
+            "http://h/live/play/token/91265",   // provider's redirect target
+            "http://h/a/b/c/123",               // not Xtream-shaped
+            "http://h/user/pass/name.ts",       // id not numeric
+            "https://iptv-org.github.io/iptv/x.m3u8",
+        ] {
+            assert_eq!(xtream_hls_variant(url), None, "{url}");
+        }
     }
 
     #[test]

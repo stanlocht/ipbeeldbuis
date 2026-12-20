@@ -253,7 +253,7 @@ fn handle_cast(
     // 1. Look at the stream first: most "stuck on the cast logo" cases can be
     //    predicted from here.
     ui::draw_cast_message(terminal, &format!("Checking the stream for {}…", ch.name))?;
-    let probe = cast_probe::probe(&ch.url);
+    let probe = cast_probe::probe_for_cast(&ch.url);
     log.extend(probe.report(&redactor));
     let verdict = probe.verdict();
     match &verdict {

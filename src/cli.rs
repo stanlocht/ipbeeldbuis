@@ -253,7 +253,7 @@ fn cast(args: CastArgs) -> Result<()> {
         (kind, url.clone())
     } else {
         println!("Checking the stream from this computer…");
-        let probe = cast_probe::probe(&url);
+        let probe = cast_probe::probe_for_cast(&url);
         for line in probe.report(&redactor) {
             say(line, &mut log);
         }

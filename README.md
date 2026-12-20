@@ -128,21 +128,26 @@ Chromecasts on your network, sends the stream and waits until the Chromecast act
 starts playing. If it doesn't, you get the reason. While casting, `c` opens
 Pause / Resume / Stop, and `Enter` still plays locally in mpv.
 
-The Chromecast fetches the stream itself and uses its built-in player, which has limits:
+The Chromecast fetches the stream itself and uses its built-in player, which has limits.
+ipbeeldbuis works around the common IPTV problems:
 
-| Stream | Casts? |
-|--------|--------|
-| HLS (`.m3u8`) with CORS headers | yes |
-| HLS without CORS headers | usually hangs on the cast logo |
-| MP4 / WebM | yes |
+| Stream | What happens |
+|--------|--------------|
+| HLS (`.m3u8`) | casts; if the provider redirects without CORS headers (which blocks the Chromecast), the redirected address is cast instead |
+| Raw MPEG-TS from an Xtream provider (`…/user/pass/123` or `.ts`) | the provider's HLS version (`/live/user/pass/123.m3u8`) is used |
+| Other raw MPEG-TS | can't be cast |
+| MP4 / WebM | casts |
 | MKV | only with Chromecast-compatible codecs |
-| Raw MPEG-TS (most Xtream live channels) | no — ask your provider for HLS (`output=m3u8`) |
+
+Xtream accounts often allow only one or two connections at a time. If someone else is
+watching on the same account, the Chromecast may be refused.
 
 To see what happens with a specific channel:
 
 ```bash
 ipbeeldbuis cast "NPO 1" --probe-only      # only check the stream
 ipbeeldbuis cast "NPO 1" --device living   # check, cast, and print every step
+ipbeeldbuis cast "NPO 1" --verbose          # …including every message from the Chromecast
 ```
 
 Every cast attempt is also logged (passwords hidden) to `cast.log` in the cache folder
