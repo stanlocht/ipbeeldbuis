@@ -139,6 +139,16 @@ ipbeeldbuis works around the common IPTV problems:
 | MP4 / WebM | casts |
 | MKV | only with Chromecast-compatible codecs |
 
+The codecs matter too. Before casting, ipbeeldbuis reads them from the start of the stream
+(shown as `Codecs` in `cast --probe-only`) and warns you about ones your Chromecast can't play:
+
+| Codec | Plays on |
+|-------|----------|
+| H.264 up to 1080p, AAC or MP3 audio | every Chromecast |
+| H.265/HEVC, or anything 4K (often "UHD" channels) | only Chromecast Ultra and Chromecast with Google TV |
+| Dolby (AC-3 / E-AC-3) as the only audio | only if your TV or receiver decodes Dolby |
+| MPEG-2 video, H.264 High 10 / 4:2:2 / 4:4:4 | no Chromecast |
+
 Xtream accounts often allow only one or two connections at a time. Before playing or
 casting, ipbeeldbuis asks your provider how many are in use and warns you when the account
 is full (for example when someone you share it with is watching).

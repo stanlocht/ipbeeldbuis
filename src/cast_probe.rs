@@ -5,11 +5,14 @@
 //! usual reasons for IPTV are:
 //! - the stream is raw MPEG-TS (not supported at all), or
 //! - it is HLS but the server sends no CORS headers (required for HLS), or
-//! - we announced the wrong content type (e.g. an MP4 announced as HLS).
+//! - we announced the wrong content type (e.g. an MP4 announced as HLS), or
+//! - the video codec is too new for the model (H.265/HEVC or 4K on an older
+//!   Chromecast, which only plays H.264 up to 1080p).
 //!
-//! `probe` downloads the first few KB of the stream and works out which.
+//! `probe` downloads the start of the stream and works out which.
 
 use crate::redact::Redactor;
+use crate::ts_codecs::{self, CodecProblem, Codecs};
 use std::io::Read;
 use std::time::Duration;
 
@@ -80,6 +83,8 @@ pub struct Probe {
     pub hls: Option<HlsProbe>,
     /// Set when this is the provider's HLS version of a raw-TS channel link.
     pub hls_variant_of: Option<String>,
+    /// Codecs of a raw MPEG-TS stream.
+    pub codecs: Option<Codecs>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -90,6 +95,8 @@ pub struct HlsProbe {
     pub segment_status: Option<u16>,
     pub segment_kind: Option<&'static str>,
     pub segment_cors: Option<String>,
+    /// Codecs read from the first segment (MPEG-TS segments only).
+    pub codecs: Option<Codecs>,
     pub error: Option<String>,
 }
 
@@ -228,6 +235,8 @@ pub fn probe(url: &str) -> Probe {
     p.kind = Some(kind);
     if kind == StreamKind::Hls && f.status < 400 {
         p.hls = Some(probe_hls(&client, &f));
+    } else if kind == StreamKind::MpegTs {
+        p.codecs = ts_codecs::detect(&f.head);
     }
     p
 }
@@ -324,11 +333,16 @@ fn probe_hls(client: &reqwest::blocking::Client, master: &Fetched) -> HlsProbe {
         return h;
     };
     h.segment_url = Some(segment.clone());
-    match fetch_head(client, &segment, 4 * 1024) {
+    // Enough of the segment to reach the first video frame's header.
+    match fetch_head(client, &segment, 384 * 1024) {
         Ok(s) => {
             h.segment_status = Some(s.status);
             h.segment_cors = s.cors;
-            h.segment_kind = Some(match sniff(&s.head, s.content_type.as_deref(), &segment) {
+            let kind = sniff(&s.head, s.content_type.as_deref(), &segment);
+            if kind == StreamKind::MpegTs {
+                h.codecs = ts_codecs::detect(&s.head);
+            }
+            h.segment_kind = Some(match kind {
                 StreamKind::MpegTs => "MPEG-TS segments",
                 StreamKind::Mp4 => "fMP4 segments",
                 _ if s.head.starts_with(b"ID3") || s.head.starts_with(&[0xFF, 0xF1]) => {
@@ -471,6 +485,14 @@ impl Probe {
             }
             StreamKind::Hls => {
                 let h = self.hls.clone().unwrap_or_default();
+                let codec_problem = h.codecs.as_ref().and_then(Codecs::problem);
+                match &codec_problem {
+                    Some(CodecProblem::NeedsNewerChromecast(m)) => {
+                        return Verdict::LikelyFails(m.clone());
+                    }
+                    Some(CodecProblem::Unplayable(m)) => return Verdict::Unsupported(m.clone()),
+                    _ => {}
+                }
                 let no_cors = self.cors.is_none()
                     || matches!(h.variant_cors, Some(None))
                     || (h.segment_url.is_some() && h.segment_cors.is_none());
@@ -487,6 +509,8 @@ impl Probe {
                         "HLS playlist works, but its first segment returns HTTP {}.",
                         h.segment_status.unwrap_or(0)
                     ))
+                } else if let Some(CodecProblem::Audio(m)) = codec_problem {
+                    Verdict::Unsure(m)
                 } else {
                     Verdict::Ok
                 }
@@ -542,6 +566,9 @@ impl Probe {
             ));
             out.push(format!("Format    {}", self.kind().label()));
         }
+        if let Some(c) = &self.codecs {
+            out.push(format!("Codecs    {}", c.summary()));
+        }
         if let Some(h) = &self.hls {
             if h.is_master {
                 out.push(format!(
@@ -561,6 +588,9 @@ impl Probe {
                     h.segment_kind.unwrap_or("?"),
                     h.segment_cors.as_deref().unwrap_or("none")
                 ));
+            }
+            if let Some(c) = &h.codecs {
+                out.push(format!("Codecs    {}", c.summary()));
             }
             if let Some(e) = &h.error {
                 out.push(format!("HLS error {}", r.text(e)));
@@ -692,6 +722,59 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.verdict(), Verdict::Ok);
+    }
+
+    #[test]
+    fn codec_problems_shape_the_verdict() {
+        use crate::ts_codecs::{AudioCodec, VideoCodec};
+        let hd = Codecs {
+            video: Some(VideoCodec::H264),
+            audio: vec![AudioCodec::Aac],
+            width: Some(1920),
+            height: Some(1080),
+            profile: Some("High"),
+            level: Some(40),
+        };
+        let with = |c: Codecs, segment_cors: Option<&str>| Probe {
+            status: Some(200),
+            kind: Some(StreamKind::Hls),
+            cors: Some("*".into()),
+            hls: Some(HlsProbe {
+                segment_url: Some("http://h/s.ts".into()),
+                segment_status: Some(200),
+                segment_cors: segment_cors.map(str::to_string),
+                codecs: Some(c),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(with(hd.clone(), Some("*")).verdict(), Verdict::Ok);
+        // HEVC is reported even when CORS is also missing: fixing CORS
+        // wouldn't help on an older Chromecast.
+        let hevc = Codecs {
+            video: Some(VideoCodec::Hevc),
+            ..hd.clone()
+        };
+        match with(hevc, None).verdict() {
+            Verdict::LikelyFails(m) => assert!(m.contains("HEVC"), "{m}"),
+            v => panic!("{v:?}"),
+        }
+        let hi444 = Codecs {
+            profile: Some("High 4:4:4"),
+            ..hd.clone()
+        };
+        assert!(matches!(
+            with(hi444, Some("*")).verdict(),
+            Verdict::Unsupported(_)
+        ));
+        let dolby = Codecs {
+            audio: vec![AudioCodec::Eac3],
+            ..hd
+        };
+        assert!(matches!(
+            with(dolby, Some("*")).verdict(),
+            Verdict::Unsure(_)
+        ));
     }
 
     #[test]

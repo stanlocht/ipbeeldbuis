@@ -9,6 +9,7 @@ mod m3u;
 mod player;
 mod redact;
 mod settings;
+mod ts_codecs;
 mod ui;
 mod xtream;
 
