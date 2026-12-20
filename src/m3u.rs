@@ -118,23 +118,46 @@ pub fn parse_epg_url(content: &str) -> Option<String> {
     extract_attr(header, "url-tvg").or_else(|| extract_attr(header, "x-tvg-url"))
 }
 
+/// A reqwest error with its causes ("connection refused", "timed out"…),
+/// without the request URL (which may contain a password).
+fn describe(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut msg = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !msg.contains(&text) {
+            msg.push_str(": ");
+            msg.push_str(&text);
+        }
+        source = cause.source();
+    }
+    msg
+}
+
 pub fn fetch_url(url: &str) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .context("Failed to build HTTP client")?;
+    // reqwest errors embed the full URL, which usually contains the account
+    // password: strip it and describe the request with a redacted URL instead.
+    let shown = crate::redact::redact_url(url);
     let response = client
         .get(url)
         .send()
-        .with_context(|| format!("Failed to fetch: {url}"))?;
+        .map_err(|e| anyhow::anyhow!("Failed to fetch {shown}: {}", describe(e)))?;
+    // Don't bail on a non-success status: some providers use non-standard
+    // codes (e.g. 512) alongside valid content. An empty or non-M3U body is
+    // reported by the caller when no channels are found.
     let status = response.status();
-    if !status.is_success() {
-        // Warn but don't bail — some providers use non-standard codes (e.g. 512)
-        // alongside valid content.
-        eprintln!("Warning: server returned HTTP {status} — trying to parse anyway");
-    }
-    let bytes = response.bytes().context("Failed to read response body")?;
+    let bytes = response.bytes().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to read response from {shown} (HTTP {status}): {}",
+            describe(e)
+        )
+    })?;
     // Detect gzip by magic bytes — some servers omit Content-Encoding: gzip
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         use std::io::Read;
