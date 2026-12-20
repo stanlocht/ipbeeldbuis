@@ -139,8 +139,9 @@ ipbeeldbuis works around the common IPTV problems:
 | MP4 / WebM | casts |
 | MKV | only with Chromecast-compatible codecs |
 
-Xtream accounts often allow only one or two connections at a time. If someone else is
-watching on the same account, the Chromecast may be refused.
+Xtream accounts often allow only one or two connections at a time. Before playing or
+casting, ipbeeldbuis asks your provider how many are in use and warns you when the account
+is full (for example when someone you share it with is watching).
 
 To see what happens with a specific channel:
 

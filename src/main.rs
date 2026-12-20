@@ -10,6 +10,7 @@ mod player;
 mod redact;
 mod settings;
 mod ui;
+mod xtream;
 
 use anyhow::Result;
 use clap::Parser;
@@ -185,6 +186,13 @@ fn tui_loop(terminal: &mut ui::Term, cfg: &mut Config, start: Option<usize>) -> 
             app.cast_status = cast_status.clone();
             match ui::run(terminal, &mut app)? {
                 ui::Action::Play(ch) => {
+                    let playlist_url = active
+                        .and_then(|i| cfg.playlists.get(i))
+                        .map(|p| p.url.clone())
+                        .unwrap_or_default();
+                    if !account_has_room(terminal, &playlist_url, &ch.url, "Play anyway?")? {
+                        continue;
+                    }
                     cast_status = None;
                     cast_session = None;
                     ui::restore_terminal(terminal);
@@ -249,6 +257,14 @@ fn handle_cast(
     let redactor = redact::Redactor::for_playlist(playlist_url);
     let mut log = vec![format!("=== {} · {}", cast_log_time(), ch.name)];
     let log_hint = format!("Details: {}", cache::cast_log_path().display());
+
+    // 0. A full account (e.g. shared, someone else watching) makes the
+    //    Chromecast's request fail, so say that up front.
+    if !account_has_room(terminal, playlist_url, &ch.url, "Cast anyway?")? {
+        log.push("Cancelled: account has no free connections.".into());
+        cache::append_cast_log(&log);
+        return Ok(());
+    }
 
     // 1. Look at the stream first: most "stuck on the cast logo" cases can be
     //    predicted from here.
@@ -349,6 +365,29 @@ fn handle_cast(
         }
     }
     Ok(())
+}
+
+/// For Xtream accounts: warn when all connections are in use and ask
+/// whether to go ahead. Returns true to continue. Silent when the provider
+/// has no account API or doesn't answer.
+fn account_has_room(
+    terminal: &mut ui::Term,
+    playlist_url: &str,
+    channel_url: &str,
+    question: &str,
+) -> Result<bool> {
+    let Some(account) = xtream::account_for(playlist_url, channel_url) else {
+        return Ok(true);
+    };
+    ui::draw_cast_message(terminal, "Checking your IPTV account…")?;
+    match xtream::connections(&account) {
+        Some(c) if c.is_full() => ui::run_confirm_popup(
+            terminal,
+            "Account in use",
+            &format!("{}\n\n{question}", xtream::full_warning(c)),
+        ),
+        _ => Ok(true),
+    }
 }
 
 fn cast_log_time() -> String {

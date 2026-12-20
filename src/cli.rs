@@ -179,7 +179,7 @@ fn cast(args: CastArgs) -> Result<()> {
     use crate::redact::Redactor;
 
     // Resolve the channel to a stream URL.
-    let (name, url, redactor) = if cache::is_remote(&args.channel) {
+    let (name, url, redactor, playlist_url) = if cache::is_remote(&args.channel) {
         // A pasted stream URL: hide its password using its own shape and
         // the secrets of every saved playlist (same account, other URL).
         let cfg = Config::load().unwrap_or_default();
@@ -187,7 +187,16 @@ fn cast(args: CastArgs) -> Result<()> {
             std::iter::once(args.channel.as_str())
                 .chain(cfg.playlists.iter().map(|p| p.url.as_str())),
         );
-        (redactor.url(&args.channel), args.channel.clone(), redactor)
+        let playlist_url = cfg
+            .default_index()
+            .map(|i| cfg.playlists[i].url.clone())
+            .unwrap_or_default();
+        (
+            redactor.url(&args.channel),
+            args.channel.clone(),
+            redactor,
+            playlist_url,
+        )
     } else {
         let cfg = Config::load()?;
         let idx = match &args.playlist {
@@ -221,6 +230,7 @@ fn cast(args: CastArgs) -> Result<()> {
                 c.name.clone(),
                 c.url.clone(),
                 Redactor::for_playlist(&p.url),
+                p.url.clone(),
             ),
             many => {
                 eprintln!("'{}' matches {} channels:", args.channel, many.len());
@@ -239,6 +249,26 @@ fn cast(args: CastArgs) -> Result<()> {
     };
 
     say(format!("Channel   {name}"), &mut log);
+    if let Some(account) = crate::xtream::account_for(&playlist_url, &url) {
+        match crate::xtream::connections(&account) {
+            Some(c) => {
+                say(
+                    format!("Account   {} of {} connections in use", c.active, c.max),
+                    &mut log,
+                );
+                if c.is_full() {
+                    say(
+                        format!("Warning   {}", crate::xtream::full_warning(c)),
+                        &mut log,
+                    );
+                }
+            }
+            None => say(
+                "Account   (provider didn't report connections)".into(),
+                &mut log,
+            ),
+        }
+    }
     let (kind, cast_url) = if args.no_probe {
         // Don't open the stream ourselves: some providers allow only one
         // connection at a time, and our check could take the Chromecast's.

@@ -1,5 +1,12 @@
 use crate::cast_probe::StreamKind;
 use anyhow::{Result, anyhow};
+use rust_cast::ChannelMessage;
+use rust_cast::channels::connection::ConnectionChannel;
+use rust_cast::channels::heartbeat::HeartbeatChannel;
+use rust_cast::channels::media::MediaChannel;
+use rust_cast::channels::receiver::ReceiverChannel;
+use rust_cast::message_manager::{CastMessage, CastMessagePayload, MessageManager};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub struct CastDevice {
@@ -77,6 +84,108 @@ pub enum CastOutcome {
     TimedOut(String),
 }
 
+/// Our own connection to a Chromecast, built from rust_cast's parts. Unlike
+/// `rust_cast::CastDevice` it gives access to the message manager, so a LOAD
+/// can be sent without blocking: rust_cast's `load()` waits for the reply
+/// without answering heartbeats, and the Chromecast drops connections that
+/// miss two PINGs (~10 s). Slow streams (e.g. UHD) take longer than that.
+struct Conn {
+    mm: Rc<MessageManager<TlsStream>>,
+    connection: ConnectionChannel<'static, TlsStream>,
+    heartbeat: HeartbeatChannel<'static, TlsStream>,
+    receiver: ReceiverChannel<'static, TlsStream>,
+    media: MediaChannel<'static, TlsStream>,
+}
+
+type TlsStream = rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>;
+
+const SENDER_ID: &str = "sender-0";
+const RECEIVER_ID: &str = "receiver-0";
+const MEDIA_NAMESPACE: &str = "urn:x-cast:com.google.cast.media";
+
+impl Conn {
+    fn open(addr: &str, port: u16) -> Result<Self> {
+        // Chromecasts use self-signed certificates.
+        let config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(
+                rust_cast::NoCertificateVerification {},
+            ))
+            .with_no_client_auth();
+        let server_name = rustls::pki_types::ServerName::try_from(addr.to_string())
+            .map_err(|e| anyhow!("Bad address {addr}: {e}"))?;
+        let tcp = std::net::TcpStream::connect_timeout(
+            &format!("{addr}:{port}")
+                .parse()
+                .map_err(|e| anyhow!("Bad address {addr}:{port}: {e}"))?,
+            Duration::from_secs(5),
+        )?;
+        let tls = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)?;
+        let mm = Rc::new(MessageManager::new(rustls::StreamOwned::new(tls, tcp)));
+        Ok(Self {
+            connection: ConnectionChannel::new(SENDER_ID, Rc::clone(&mm)),
+            heartbeat: HeartbeatChannel::new(SENDER_ID, RECEIVER_ID, Rc::clone(&mm)),
+            receiver: ReceiverChannel::new(SENDER_ID, RECEIVER_ID, Rc::clone(&mm)),
+            media: MediaChannel::new(SENDER_ID, Rc::clone(&mm)),
+            mm,
+        })
+    }
+
+    /// Next message from the device (buffered ones first), parsed.
+    fn receive(&self) -> Result<ChannelMessage, rust_cast::errors::Error> {
+        let msg = self.mm.receive()?;
+        Ok(if self.connection.can_handle(&msg) {
+            ChannelMessage::Connection(self.connection.parse(&msg)?)
+        } else if self.heartbeat.can_handle(&msg) {
+            ChannelMessage::Heartbeat(self.heartbeat.parse(&msg)?)
+        } else if self.media.can_handle(&msg) {
+            ChannelMessage::Media(self.media.parse(&msg)?)
+        } else if self.receiver.can_handle(&msg) {
+            ChannelMessage::Receiver(self.receiver.parse(&msg)?)
+        } else {
+            ChannelMessage::Raw(msg)
+        })
+    }
+
+    /// Send a LOAD request and return its request id, without waiting.
+    fn send_load(
+        &self,
+        transport_id: &str,
+        session_id: &str,
+        url: &str,
+        title: &str,
+        kind: StreamKind,
+    ) -> Result<u32> {
+        let request_id = self.mm.generate_request_id().get();
+        let stream_type = if matches!(kind, StreamKind::Hls | StreamKind::MpegTs) {
+            "LIVE"
+        } else {
+            "BUFFERED"
+        };
+        let payload = serde_json::json!({
+            "type": "LOAD",
+            "requestId": request_id,
+            "sessionId": session_id,
+            "media": {
+                "contentId": url,
+                "streamType": stream_type,
+                "contentType": kind.content_type(),
+                "metadata": { "metadataType": 0, "title": title },
+            },
+            "autoplay": true,
+            "currentTime": 0,
+            "customData": {},
+        });
+        self.mm.send(CastMessage {
+            namespace: MEDIA_NAMESPACE.to_string(),
+            source: SENDER_ID.to_string(),
+            destination: transport_id.to_string(),
+            payload: CastMessagePayload::String(payload.to_string()),
+        })?;
+        Ok(request_id)
+    }
+}
+
 /// Cast `url` and watch the Chromecast until playback really starts, it
 /// reports an error, or `timeout` passes. `on_event` receives a line for every
 /// state change (for the UI and the cast log).
@@ -89,13 +198,9 @@ pub fn cast_and_watch(
     verbose: bool,
     on_event: &mut dyn FnMut(&str),
 ) -> Result<(CastSession, CastOutcome)> {
-    use rust_cast::CastDevice as RustCastDevice;
-    use rust_cast::ChannelMessage;
     use rust_cast::channels::connection::ConnectionResponse;
     use rust_cast::channels::heartbeat::HeartbeatResponse;
-    use rust_cast::channels::media::{
-        GenericMediaMetadata, IdleReason, Media, MediaResponse, Metadata, PlayerState, StreamType,
-    };
+    use rust_cast::channels::media::{IdleReason, MediaResponse, PlayerState, StatusEntry};
     use rust_cast::channels::receiver::{CastDeviceApp, ReceiverResponse};
 
     let started = Instant::now();
@@ -110,10 +215,9 @@ pub fn cast_and_watch(
         "Connecting to {} ({}:{})",
         device.name, device.addr, device.port
     ));
-    let dev = RustCastDevice::connect_without_host_verification(device.addr.as_str(), device.port)
-        .map_err(|e| anyhow!("Connect failed: {e}"))?;
+    let dev = Conn::open(&device.addr, device.port).map_err(|e| anyhow!("Connect failed: {e}"))?;
     dev.connection
-        .connect("receiver-0")
+        .connect(RECEIVER_ID)
         .map_err(|e| anyhow!("Receiver connect failed: {e}"))?;
     dev.heartbeat
         .ping()
@@ -125,64 +229,21 @@ pub fn cast_and_watch(
         .launch_app(&CastDeviceApp::DefaultMediaReceiver)
         .map_err(|e| anyhow!("App launch failed: {e}"))?;
     dev.connection
-        .connect(app.transport_id.as_str())
+        .connect(app.transport_id.clone())
         .map_err(|e| anyhow!("App transport connect failed: {e}"))?;
 
-    let stream_type = if kind == StreamKind::Hls || kind == StreamKind::MpegTs {
-        StreamType::Live
-    } else {
-        StreamType::Buffered
-    };
-    emit(&format!(
-        "Loading stream as {} ({stream_type:?})",
-        kind.content_type()
-    ));
-    let status = dev.media.load(
-        app.transport_id.as_str(),
-        app.session_id.as_str(),
-        &Media {
-            content_id: url.to_string(),
-            stream_type,
-            content_type: kind.content_type().to_string(),
-            metadata: Some(Metadata::Generic(GenericMediaMetadata {
-                title: Some(title.to_string()),
-                subtitle: None,
-                images: Vec::new(),
-                release_date: None,
-            })),
-            duration: None,
-        },
-    );
-    let status = match status {
-        Ok(st) => st,
-        Err(rust_cast::errors::Error::Io(e)) => {
-            // The Chromecast sometimes drops the control connection while it
-            // starts a stream, and plays it anyway. Ask it what it's doing.
-            emit(&format!(
-                "Connection dropped while loading ({e}); reconnecting to check"
-            ));
-            return Ok(recovered_outcome(device, &mut emit));
-        }
-        Err(e) => return Err(anyhow!("The Chromecast refused the stream: {e}")),
-    };
+    emit(&format!("Loading stream as {}", kind.content_type()));
+    let load_request = dev.send_load(&app.transport_id, &app.session_id, url, title, kind)?;
 
-    let media_session_id = status
-        .entries
-        .first()
-        .ok_or_else(|| anyhow!("No media session in load response"))?
-        .media_session_id;
-    let session = CastSession {
+    let mut session = CastSession {
         device_name: device.name.clone(),
         addr: device.addr.clone(),
         port: device.port,
         transport_id: app.transport_id.clone(),
-        media_session_id,
+        media_session_id: 0,
     };
-
-    // The LOAD reply only means "accepted". Keep listening: the Chromecast
-    // sends status updates (and a heartbeat PING every ~5 s, which also lets
-    // this loop notice the timeout).
-    let describe_entry = |e: &rust_cast::channels::media::StatusEntry| {
+    let mut media_session_id: Option<i32> = None;
+    let describe_entry = |e: &StatusEntry| {
         let mut s = match &e.extended_status {
             Some(ext) => format!("{} ({})", e.player_state, ext.player_state),
             None => e.player_state.to_string(),
@@ -192,16 +253,13 @@ pub fn cast_and_watch(
         }
         s
     };
-    let mut last_state = status
-        .entries
-        .first()
-        .map(describe_entry)
-        .unwrap_or_else(|| "LOADING".into());
-    emit(&format!("Chromecast: {last_state}"));
+    let mut last_state = "waiting for the Chromecast to accept the stream".to_string();
     let mut last_error: Option<String> = None;
     let mut seen_running = false;
     let mut last_app_text = String::new();
 
+    // Listen until the outcome is clear. The Chromecast PINGs every ~5 s,
+    // which we always answer, and which wakes this loop to check the timeout.
     let outcome = loop {
         if started.elapsed() > timeout {
             emit(&format!(
@@ -214,26 +272,38 @@ pub fn cast_and_watch(
             Ok(m) => m,
             Err(e) => {
                 emit(&format!("Connection dropped ({e}); reconnecting to check"));
-                let (_, outcome) = recovered_outcome(device, &mut emit);
+                let (recovered, outcome) = recovered_outcome(device, &mut emit);
+                session = recovered;
                 break outcome;
             }
         };
         match msg {
             ChannelMessage::Heartbeat(HeartbeatResponse::Ping) => {
-                // Answer straight away. Never wait for anything else here: a
-                // player stuck loading doesn't answer requests, and the
-                // Chromecast drops us after ~15 s of unanswered pings.
                 let _ = dev.heartbeat.pong();
                 if verbose {
                     emit("(heartbeat)");
                 }
             }
             ChannelMessage::Media(MediaResponse::Status(st)) => {
+                // The reply to our LOAD tells us our media session.
+                if media_session_id.is_none()
+                    && (st.request_id == load_request
+                        || st
+                            .entries
+                            .iter()
+                            .any(|e| e.media.as_ref().is_some_and(|m| m.content_id == url)))
+                {
+                    media_session_id = st.entries.first().map(|e| e.media_session_id);
+                    if let Some(id) = media_session_id {
+                        session.media_session_id = id;
+                        emit("Chromecast accepted the stream");
+                    }
+                }
                 // Ignore statuses of other (older) media sessions.
                 let Some(e) = st
                     .entries
                     .iter()
-                    .find(|e| e.media_session_id == media_session_id)
+                    .find(|e| Some(e.media_session_id) == media_session_id)
                 else {
                     continue;
                 };
@@ -269,27 +339,40 @@ pub fn cast_and_watch(
                 emit(&text);
                 last_error = Some(text);
             }
-            ChannelMessage::Media(MediaResponse::LoadFailed(_)) => {
-                break CastOutcome::Failed("The Chromecast failed to load the stream.".into());
+            ChannelMessage::Media(MediaResponse::LoadFailed(f)) if f.request_id == load_request => {
+                break CastOutcome::Failed(
+                    last_error
+                        .clone()
+                        .unwrap_or_else(|| "The Chromecast failed to load the stream.".into()),
+                );
+            }
+            ChannelMessage::Media(MediaResponse::LoadCancelled(f))
+                if f.request_id == load_request =>
+            {
+                break CastOutcome::Failed("The load was cancelled by another request.".into());
+            }
+            ChannelMessage::Media(MediaResponse::InvalidRequest(r))
+                if r.request_id == load_request =>
+            {
+                break CastOutcome::Failed(format!(
+                    "The Chromecast rejected the request ({}).",
+                    r.reason.unwrap_or_else(|| "no reason given".into())
+                ));
             }
             ChannelMessage::Receiver(ReceiverResponse::Status(rs)) => {
-                // Statuses buffered while the player was starting can predate
-                // it, so only treat "our player is gone" as closed once a
-                // status has shown it running.
-                let running = rs
+                let ours = rs
                     .applications
                     .iter()
-                    .any(|a| a.transport_id == app.transport_id);
-                if let Some(a) = rs
-                    .applications
-                    .iter()
-                    .find(|a| a.transport_id == app.transport_id)
+                    .find(|a| a.transport_id == app.transport_id);
+                if let Some(a) = ours
                     && a.status_text != last_app_text
                 {
                     last_app_text = a.status_text.clone();
                     emit(&format!("Player says: \"{}\"", a.status_text));
                 }
-                if running {
+                // Statuses buffered while the player was starting can predate
+                // it; only a disappearance after it was seen counts.
+                if ours.is_some() {
                     seen_running = true;
                 } else if seen_running {
                     break CastOutcome::Failed("The media player on the Chromecast closed.".into());

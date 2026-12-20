@@ -232,10 +232,9 @@ pub fn probe(url: &str) -> Probe {
     p
 }
 
-/// The HLS address of an Xtream live channel, for links that point at the
-/// raw MPEG-TS stream: `http://host/user/pass/123`, `…/123.ts` or
-/// `http://host/live/user/pass/123.ts` → `http://host/live/user/pass/123.m3u8`.
-pub fn xtream_hls_variant(url: &str) -> Option<String> {
+/// Parts of an Xtream channel link `http://host/[live/]user/pass/123[.ext]`:
+/// (`http://host`, user, pass, id, extension).
+pub fn xtream_parts(url: &str) -> Option<(String, String, String, String, Option<String>)> {
     let scheme_end = url.find("://")? + 3;
     let path_start = scheme_end + url[scheme_end..].find('/')?;
     let base = &url[..path_start];
@@ -255,14 +254,28 @@ pub fn xtream_hls_variant(url: &str) -> Option<String> {
     let reserved = ["movie", "series", "hls", "play", "timeshift", "live"];
     if id.is_empty()
         || !id.chars().all(|c| c.is_ascii_digit())
-        || !matches!(ext, None | Some("ts"))
         || user.is_empty()
         || pass.is_empty()
         || reserved.contains(user)
     {
         return None;
     }
-    Some(format!("{base}/live/{user}/{pass}/{id}.m3u8"))
+    Some((
+        base.to_string(),
+        user.to_string(),
+        pass.to_string(),
+        id.to_string(),
+        ext.map(str::to_string),
+    ))
+}
+
+/// The HLS address of an Xtream live channel, for links that point at the
+/// raw MPEG-TS stream: `http://host/user/pass/123`, `…/123.ts` or
+/// `http://host/live/user/pass/123.ts` → `http://host/live/user/pass/123.m3u8`.
+pub fn xtream_hls_variant(url: &str) -> Option<String> {
+    let (base, user, pass, id, ext) = xtream_parts(url)?;
+    matches!(ext.as_deref(), None | Some("ts"))
+        .then(|| format!("{base}/live/{user}/{pass}/{id}.m3u8"))
 }
 
 /// Probe a channel for casting. For Xtream live links, the provider's HLS

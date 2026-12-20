@@ -1106,6 +1106,7 @@ dependencies = [
  "ratatui",
  "reqwest",
  "rust_cast",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
