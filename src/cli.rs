@@ -173,11 +173,14 @@ fn cast(args: CastArgs) -> Result<()> {
 
     // Resolve the channel to a stream URL.
     let (name, url, redactor) = if cache::is_remote(&args.channel) {
-        (
-            args.channel.clone(),
-            args.channel.clone(),
-            Redactor::default(),
-        )
+        // A pasted stream URL: hide its password using its own shape and
+        // the secrets of every saved playlist (same account, other URL).
+        let cfg = Config::load().unwrap_or_default();
+        let redactor = Redactor::for_urls(
+            std::iter::once(args.channel.as_str())
+                .chain(cfg.playlists.iter().map(|p| p.url.as_str())),
+        );
+        (redactor.url(&args.channel), args.channel.clone(), redactor)
     } else {
         let cfg = Config::load()?;
         let idx = match &args.playlist {

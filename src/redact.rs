@@ -131,6 +131,17 @@ impl Redactor {
         Self { secrets }
     }
 
+    /// A redactor that knows the secrets of all these URLs.
+    pub fn for_urls<'a>(urls: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut secrets: Vec<String> = urls
+            .into_iter()
+            .flat_map(|u| Self::for_playlist(u).secrets)
+            .collect();
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        Self { secrets }
+    }
+
     pub fn text(&self, text: &str) -> String {
         self.secrets
             .iter()
@@ -238,6 +249,27 @@ mod tests {
         assert_eq!(
             r.url("http://h:80/stan/hunter2/123"),
             "http://h:80/stan/*****/123"
+        );
+    }
+
+    #[test]
+    fn redactor_for_stream_url_hides_its_own_password() {
+        let url = "http://h/live/stan/s3cretPw/1144337691.m3u8";
+        let r = Redactor::for_urls([url]);
+        assert!(!r.url(url).contains("s3cretPw"));
+        assert!(!r.text(&format!("Channel {url}")).contains("s3cretPw"));
+    }
+
+    #[test]
+    fn redactor_uses_saved_playlist_secrets_for_unknown_url_shapes() {
+        // `/user/pass/id` has no recognisable shape on its own.
+        let r = Redactor::for_urls([
+            "http://h/user/s3cretPw/123",
+            "http://h/get.php?username=user&password=s3cretPw",
+        ]);
+        assert_eq!(
+            r.url("http://h/user/s3cretPw/123"),
+            "http://h/user/*****/123"
         );
     }
 

@@ -189,6 +189,7 @@ pub fn cast_and_watch(
         .unwrap_or_else(|| "LOADING".into());
     emit(&format!("Chromecast: {last_state}"));
     let mut last_error: Option<String> = None;
+    let mut seen_running = false;
 
     let outcome = loop {
         if started.elapsed() > timeout {
@@ -203,7 +204,10 @@ pub fn cast_and_watch(
                 let _ = dev.heartbeat.pong();
                 // Ask for a fresh status now and then, in case we missed one.
                 if let Ok(st) = dev.media.get_status(app.transport_id.as_str(), None)
-                    && let Some(e) = st.entries.first()
+                    && let Some(e) = st
+                        .entries
+                        .iter()
+                        .find(|e| e.media_session_id == media_session_id)
                 {
                     let state = describe_entry(e);
                     if state != last_state {
@@ -216,7 +220,12 @@ pub fn cast_and_watch(
                 }
             }
             ChannelMessage::Media(MediaResponse::Status(st)) => {
-                let Some(e) = st.entries.first() else {
+                // Ignore statuses of other (older) media sessions.
+                let Some(e) = st
+                    .entries
+                    .iter()
+                    .find(|e| e.media_session_id == media_session_id)
+                else {
                     continue;
                 };
                 let state = describe_entry(e);
@@ -255,11 +264,16 @@ pub fn cast_and_watch(
                 break CastOutcome::Failed("The Chromecast failed to load the stream.".into());
             }
             ChannelMessage::Receiver(ReceiverResponse::Status(rs)) => {
-                if !rs
+                // Statuses buffered while the player was starting can predate
+                // it, so only treat "our player is gone" as closed once a
+                // status has shown it running.
+                let running = rs
                     .applications
                     .iter()
-                    .any(|a| a.transport_id == app.transport_id)
-                {
+                    .any(|a| a.transport_id == app.transport_id);
+                if running {
+                    seen_running = true;
+                } else if seen_running {
                     break CastOutcome::Failed("The media player on the Chromecast closed.".into());
                 }
             }
