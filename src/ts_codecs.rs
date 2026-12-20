@@ -180,7 +180,13 @@ pub enum CodecProblem {
 /// Codecs of the MPEG-TS data in `data`, or `None` if no program table was found.
 pub fn detect(data: &[u8]) -> Option<Codecs> {
     let start = sync_offset(data)?;
-    let packets = || data[start..].chunks_exact(PACKET).filter(|p| p[0] == 0x47);
+    let packets = || {
+        let (packets, _) = data[start..].as_chunks::<PACKET>();
+        packets
+            .iter()
+            .map(|p| p.as_slice())
+            .filter(|p| p[0] == 0x47)
+    };
 
     // PAT → PMT PID.
     let pmt_pid = packets().find_map(|p| {
@@ -273,7 +279,7 @@ fn section(payload: &[u8], table_id: u8) -> Option<&[u8]> {
 
 fn parse_pat(payload: &[u8]) -> Option<u16> {
     let t = section(payload, 0x00)?;
-    t.get(8..)?.chunks_exact(4).find_map(|e| {
+    t.get(8..)?.as_chunks::<4>().0.iter().find_map(|e| {
         let program = ((e[0] as u16) << 8) | e[1] as u16;
         (program != 0).then_some((((e[2] & 0x1F) as u16) << 8) | e[3] as u16)
     })
