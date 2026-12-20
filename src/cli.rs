@@ -72,6 +72,9 @@ pub struct CastArgs {
     /// Seconds to wait for the Chromecast to start playing.
     #[arg(long, default_value_t = 30)]
     pub timeout: u64,
+    /// Also print heartbeats and every other message from the Chromecast.
+    #[arg(short, long)]
+    pub verbose: bool,
 }
 
 #[derive(Subcommand)]
@@ -270,6 +273,7 @@ fn cast(args: CastArgs) -> Result<()> {
         &name,
         probe.kind(),
         std::time::Duration::from_secs(args.timeout),
+        args.verbose,
         &mut |line| {
             let line = redactor.text(line);
             println!("{line}");

@@ -299,6 +299,7 @@ fn handle_cast(
         &ch.name,
         probe.kind(),
         std::time::Duration::from_secs(25),
+        false,
         &mut |line| {
             log.push(redactor.text(line));
             let shown = line.split_once("] ").map_or(line, |(_, rest)| rest);

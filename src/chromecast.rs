@@ -86,6 +86,7 @@ pub fn cast_and_watch(
     title: &str,
     kind: StreamKind,
     timeout: Duration,
+    verbose: bool,
     on_event: &mut dyn FnMut(&str),
 ) -> Result<(CastSession, CastOutcome)> {
     use rust_cast::CastDevice as RustCastDevice;
@@ -190,9 +191,14 @@ pub fn cast_and_watch(
     emit(&format!("Chromecast: {last_state}"));
     let mut last_error: Option<String> = None;
     let mut seen_running = false;
+    let mut last_app_text = String::new();
 
     let outcome = loop {
         if started.elapsed() > timeout {
+            emit(&format!(
+                "Still not playing after {}s; the player is stuck.",
+                timeout.as_secs()
+            ));
             break CastOutcome::TimedOut(last_state.clone());
         }
         let msg = match dev.receive() {
@@ -201,22 +207,12 @@ pub fn cast_and_watch(
         };
         match msg {
             ChannelMessage::Heartbeat(HeartbeatResponse::Ping) => {
+                // Answer straight away. Never wait for anything else here: a
+                // player stuck loading doesn't answer requests, and the
+                // Chromecast drops us after ~15 s of unanswered pings.
                 let _ = dev.heartbeat.pong();
-                // Ask for a fresh status now and then, in case we missed one.
-                if let Ok(st) = dev.media.get_status(app.transport_id.as_str(), None)
-                    && let Some(e) = st
-                        .entries
-                        .iter()
-                        .find(|e| e.media_session_id == media_session_id)
-                {
-                    let state = describe_entry(e);
-                    if state != last_state {
-                        emit(&format!("Chromecast: {state}"));
-                        last_state = state;
-                    }
-                    if e.player_state == PlayerState::Playing {
-                        break CastOutcome::Playing;
-                    }
+                if verbose {
+                    emit("(heartbeat)");
                 }
             }
             ChannelMessage::Media(MediaResponse::Status(st)) => {
@@ -271,6 +267,15 @@ pub fn cast_and_watch(
                     .applications
                     .iter()
                     .any(|a| a.transport_id == app.transport_id);
+                if let Some(a) = rs
+                    .applications
+                    .iter()
+                    .find(|a| a.transport_id == app.transport_id)
+                    && a.status_text != last_app_text
+                {
+                    last_app_text = a.status_text.clone();
+                    emit(&format!("Player says: \"{}\"", a.status_text));
+                }
                 if running {
                     seen_running = true;
                 } else if seen_running {
@@ -280,7 +285,11 @@ pub fn cast_and_watch(
             ChannelMessage::Connection(ConnectionResponse::Close) => {
                 break CastOutcome::Failed("The Chromecast closed the connection.".into());
             }
-            _ => {}
+            other => {
+                if verbose {
+                    emit(&format!("(message) {other:?}"));
+                }
+            }
         }
     };
     emit(&format!("Result: {outcome:?}"));
