@@ -13,13 +13,28 @@ import tarfile
 import tempfile
 import urllib.request
 
-VERSION = "0.1.1"
 REPO = "stanlocht/ipbeeldbuis"
 
 
+def _version() -> str:
+    # The binary release always matches the installed package version.
+    try:
+        from importlib.metadata import version
+
+        return version("ipbeeldbuis")
+    except Exception:
+        return "0.3.0"
+
+
+VERSION = _version()
+
+
 def _binary_path() -> str:
+    # Versioned name, so an upgraded package never reuses an older binary.
     here = os.path.dirname(os.path.abspath(__file__))
-    name = "ipbeeldbuis.exe" if sys.platform == "win32" else "ipbeeldbuis"
+    name = f"ipbeeldbuis-{VERSION}"
+    if sys.platform == "win32":
+        name += ".exe"
     return os.path.join(here, name)
 
 

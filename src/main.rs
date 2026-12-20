@@ -355,3 +355,18 @@ fn load_playlist_content(
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// The Python wrapper downloads the GitHub release matching its own
+    /// version, so both version numbers must be bumped together.
+    #[test]
+    fn python_package_version_matches_cargo() {
+        let pyproject = include_str!("../pyproject.toml");
+        let expected = format!("version = \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(
+            pyproject.lines().any(|l| l.trim() == expected),
+            "pyproject.toml must contain `{expected}`"
+        );
+    }
+}
