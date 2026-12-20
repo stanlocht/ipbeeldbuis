@@ -1130,22 +1130,98 @@ pub fn run_load_error(terminal: &mut Term, title: &str, message: &str) -> Result
 
 /// Draw a "Searching for Cast devices..." overlay and return immediately.
 pub fn draw_cast_searching(terminal: &mut Term) -> Result<()> {
+    draw_cast_message(terminal, "Searching for Chromecast devices on network...")
+}
+
+/// Draw a cast progress overlay (may span several lines) and return.
+pub fn draw_cast_message(terminal: &mut Term, message: &str) -> Result<()> {
     terminal.draw(|f| {
-        let popup = centered_rect(60, 20, f.area());
+        let popup = centered_rect_abs(76, 8, f.area());
         f.render_widget(Clear, popup);
         f.render_widget(
-            Paragraph::new("Searching for Chromecast devices on network...")
+            Paragraph::new(message.to_string())
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(ACCENT))
-                        .style(Style::default().bg(BG)),
+                        .style(Style::default().bg(BG))
+                        .title(Span::styled(" Chromecast ", Style::default().fg(ACCENT))),
                 )
-                .alignment(Alignment::Center),
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
             popup,
         );
     })?;
     Ok(())
+}
+
+/// Split a message on newlines (a single Span would print them as nothing).
+fn message_lines(message: &str) -> Vec<Line<'static>> {
+    message
+        .lines()
+        .map(|l| {
+            Line::from(Span::styled(
+                l.to_string(),
+                Style::default().fg(Color::White),
+            ))
+        })
+        .collect()
+}
+
+/// Ask a yes/no question. Returns true for `y`.
+pub fn run_confirm_popup(terminal: &mut Term, title: &str, message: &str) -> Result<bool> {
+    loop {
+        terminal.draw(|f| {
+            let popup = centered_rect_abs(76, 11, f.area());
+            f.render_widget(Clear, popup);
+            f.render_widget(
+                Paragraph::new({
+                    let mut lines = message_lines(message);
+                    lines.push(Line::raw(""));
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "y",
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" yes    ", Style::default().fg(DIM)),
+                        Span::styled(
+                            "n",
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" no", Style::default().fg(DIM)),
+                    ]));
+                    lines
+                })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Rgb(255, 190, 90)))
+                        .style(Style::default().bg(BG))
+                        .title(Span::styled(
+                            format!(" {title} "),
+                            Style::default()
+                                .fg(Color::Rgb(255, 190, 90))
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                )
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: false }),
+                popup,
+            );
+        })?;
+        if let Event::Key(key) = event::read()? {
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => return Ok(true),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Show a device picker popup. Returns the selected device index, or None if cancelled.
@@ -1218,14 +1294,18 @@ pub fn run_device_picker(
 pub fn run_error_popup(terminal: &mut Term, message: &str) -> Result<()> {
     loop {
         terminal.draw(|f| {
-            let popup = centered_rect(60, 30, f.area());
+            let popup = centered_rect_abs(80, 14, f.area());
             f.render_widget(Clear, popup);
             f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(Span::styled(message, Style::default().fg(Color::White))),
-                    Line::raw(""),
-                    Line::from(Span::styled("[Press any key]", Style::default().fg(DIM))),
-                ])
+                Paragraph::new({
+                    let mut lines = message_lines(message);
+                    lines.push(Line::raw(""));
+                    lines.push(Line::from(Span::styled(
+                        "[Press any key]",
+                        Style::default().fg(DIM),
+                    )));
+                    lines
+                })
                 .block(
                     Block::default()
                         .borders(Borders::ALL)

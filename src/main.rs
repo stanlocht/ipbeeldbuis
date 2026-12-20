@@ -1,4 +1,5 @@
 mod cache;
+mod cast_probe;
 mod chromecast;
 mod cli;
 mod config;
@@ -194,7 +195,17 @@ fn tui_loop(terminal: &mut ui::Term, cfg: &mut Config, start: Option<usize>) -> 
                     }
                 }
                 ui::Action::Cast(ch) => {
-                    handle_cast(terminal, &ch, &mut cast_status, &mut cast_session)?;
+                    let playlist_url = active
+                        .and_then(|i| cfg.playlists.get(i))
+                        .map(|p| p.url.clone())
+                        .unwrap_or_default();
+                    handle_cast(
+                        terminal,
+                        &ch,
+                        &playlist_url,
+                        &mut cast_status,
+                        &mut cast_session,
+                    )?;
                 }
                 ui::Action::CastControl => {
                     handle_cast_control(terminal, &mut cast_status, &mut cast_session)?;
@@ -230,39 +241,121 @@ fn tui_loop(terminal: &mut ui::Term, cfg: &mut Config, start: Option<usize>) -> 
 fn handle_cast(
     terminal: &mut ui::Term,
     ch: &m3u::Channel,
+    playlist_url: &str,
     cast_status: &mut Option<String>,
     cast_session: &mut Option<chromecast::CastSession>,
 ) -> Result<()> {
+    use cast_probe::Verdict;
+    let redactor = redact::Redactor::for_playlist(playlist_url);
+    let mut log = vec![format!("=== {} · {}", cast_log_time(), ch.name)];
+    let log_hint = format!("Details: {}", cache::cast_log_path().display());
+
+    // 1. Look at the stream first: most "stuck on the cast logo" cases can be
+    //    predicted from here.
+    ui::draw_cast_message(terminal, &format!("Checking the stream for {}…", ch.name))?;
+    let probe = cast_probe::probe(&ch.url);
+    log.extend(probe.report(&redactor));
+    let verdict = probe.verdict();
+    match &verdict {
+        Verdict::Unsupported(msg) => {
+            cache::append_cast_log(&log);
+            ui::run_error_popup(terminal, &format!("Can't cast {}. {msg}", ch.name))?;
+            return Ok(());
+        }
+        Verdict::LikelyFails(msg) => {
+            let go = ui::run_confirm_popup(
+                terminal,
+                "This will probably not play",
+                &format!("{msg}\n\nCast anyway?"),
+            )?;
+            if !go {
+                log.push("Cancelled by user after the stream check.".into());
+                cache::append_cast_log(&log);
+                return Ok(());
+            }
+        }
+        Verdict::Ok | Verdict::Unsure(_) => {}
+    }
+
+    // 2. Find a Chromecast.
     ui::draw_cast_searching(terminal)?;
     let devices = chromecast::discover_devices(4);
-
     if devices.is_empty() {
+        log.push("No Chromecast devices found.".into());
+        cache::append_cast_log(&log);
         ui::run_error_popup(terminal, "No Chromecast devices found on network.")?;
         return Ok(());
     }
-
-    let format = chromecast::detect_format(&ch.url);
-    if matches!(format, chromecast::StreamFormat::MpegTs) {
-        ui::run_error_popup(
-            terminal,
-            "Stream is MPEG-TS — not supported by Chromecast. Use Enter to play locally.",
-        )?;
+    let Some(idx) = ui::run_device_picker(terminal, &devices, &ch.name)? else {
         return Ok(());
-    }
+    };
+    let device = &devices[idx];
 
-    if let Some(idx) = ui::run_device_picker(terminal, &devices, &ch.name)? {
-        match chromecast::cast(&devices[idx], &ch.url, &ch.name) {
-            Ok(session) => {
-                *cast_status = Some(format!("Casting: {}", ch.name));
-                *cast_session = Some(session);
-            }
-            Err(e) => {
-                ui::run_error_popup(terminal, &format!("Cast failed: {e}"))?;
-            }
+    // 3. Cast, and wait until the Chromecast actually plays (or says why not).
+    let header = format!("Casting {} to {}…", ch.name, device.name);
+    let result = chromecast::cast_and_watch(
+        device,
+        &ch.url,
+        &ch.name,
+        probe.kind(),
+        std::time::Duration::from_secs(25),
+        &mut |line| {
+            log.push(redactor.text(line));
+            let shown = line.split_once("] ").map_or(line, |(_, rest)| rest);
+            let _ = ui::draw_cast_message(terminal, &format!("{header}\n\n{shown}"));
+        },
+    );
+    cache::append_cast_log(&log);
+
+    let hint = match &verdict {
+        Verdict::LikelyFails(m) | Verdict::Unsure(m) => format!("\n\nLikely cause: {m}"),
+        _ => String::new(),
+    };
+    match result {
+        Ok((session, chromecast::CastOutcome::Playing)) => {
+            *cast_status = Some(format!("Casting: {}", ch.name));
+            *cast_session = Some(session);
+        }
+        Ok((_, chromecast::CastOutcome::Failed(reason))) => {
+            ui::run_error_popup(
+                terminal,
+                &format!(
+                    "Cast failed: {}{hint}\n\n{log_hint}",
+                    redactor.text(&reason)
+                ),
+            )?;
+        }
+        Ok((session, chromecast::CastOutcome::TimedOut(state))) => {
+            // Keep the session so `c` can still stop it on the TV.
+            *cast_status = Some(format!("Casting (not playing yet): {}", ch.name));
+            *cast_session = Some(session);
+            ui::run_error_popup(
+                terminal,
+                &format!(
+                    "The Chromecast accepted the stream but hasn't started playing \
+                     (still {state}).{hint}\n\nPress c to stop it. {log_hint}"
+                ),
+            )?;
+        }
+        Err(e) => {
+            ui::run_error_popup(
+                terminal,
+                &format!(
+                    "Cast failed: {}\n\n{log_hint}",
+                    redactor.text(&format!("{e:#}"))
+                ),
+            )?;
         }
     }
-
     Ok(())
+}
+
+fn cast_log_time() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    epg::format_time(now)
 }
 
 fn handle_cast_control(

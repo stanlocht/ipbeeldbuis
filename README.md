@@ -123,13 +123,30 @@ you can retry, fix the URL in settings, or quit.
 
 ## Chromecast
 
-Press `c` on a channel. ipbeeldbuis looks for Chromecasts on your network for a few
-seconds, lets you pick one if there are several, and sends the stream to it. While
-casting, `c` opens Pause / Resume / Stop, and `Enter` still plays locally in mpv.
+Press `c` on a channel. ipbeeldbuis first checks the stream, then looks for
+Chromecasts on your network, sends the stream and waits until the Chromecast actually
+starts playing. If it doesn't, you get the reason. While casting, `c` opens
+Pause / Resume / Stop, and `Enter` still plays locally in mpv.
 
-The Chromecast fetches the stream itself, so it must be able to reach your provider.
-HLS (`.m3u8`) streams work best. Raw MPEG-TS streams (`.ts`, common for Xtream live
-channels) aren't supported by the Chromecast and are refused.
+The Chromecast fetches the stream itself and uses its built-in player, which has limits:
+
+| Stream | Casts? |
+|--------|--------|
+| HLS (`.m3u8`) with CORS headers | yes |
+| HLS without CORS headers | usually hangs on the cast logo |
+| MP4 / WebM | yes |
+| MKV | only with Chromecast-compatible codecs |
+| Raw MPEG-TS (most Xtream live channels) | no — ask your provider for HLS (`output=m3u8`) |
+
+To see what happens with a specific channel:
+
+```bash
+ipbeeldbuis cast "NPO 1" --probe-only      # only check the stream
+ipbeeldbuis cast "NPO 1" --device living   # check, cast, and print every step
+```
+
+Every cast attempt is also logged (passwords hidden) to `cast.log` in the cache folder
+(`ipbeeldbuis info` shows where).
 
 ---
 
