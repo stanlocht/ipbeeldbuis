@@ -295,7 +295,7 @@ fn handle_cast(
     let header = format!("Casting {} to {}…", ch.name, device.name);
     let result = chromecast::cast_and_watch(
         device,
-        &ch.url,
+        probe.cast_url(),
         &ch.name,
         probe.kind(),
         std::time::Duration::from_secs(25),

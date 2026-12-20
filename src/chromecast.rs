@@ -137,25 +137,34 @@ pub fn cast_and_watch(
         "Loading stream as {} ({stream_type:?})",
         kind.content_type()
     ));
-    let status = dev
-        .media
-        .load(
-            app.transport_id.as_str(),
-            app.session_id.as_str(),
-            &Media {
-                content_id: url.to_string(),
-                stream_type,
-                content_type: kind.content_type().to_string(),
-                metadata: Some(Metadata::Generic(GenericMediaMetadata {
-                    title: Some(title.to_string()),
-                    subtitle: None,
-                    images: Vec::new(),
-                    release_date: None,
-                })),
-                duration: None,
-            },
-        )
-        .map_err(|e| anyhow!("The Chromecast refused the stream: {e}"))?;
+    let status = dev.media.load(
+        app.transport_id.as_str(),
+        app.session_id.as_str(),
+        &Media {
+            content_id: url.to_string(),
+            stream_type,
+            content_type: kind.content_type().to_string(),
+            metadata: Some(Metadata::Generic(GenericMediaMetadata {
+                title: Some(title.to_string()),
+                subtitle: None,
+                images: Vec::new(),
+                release_date: None,
+            })),
+            duration: None,
+        },
+    );
+    let status = match status {
+        Ok(st) => st,
+        Err(rust_cast::errors::Error::Io(e)) => {
+            // The Chromecast sometimes drops the control connection while it
+            // starts a stream, and plays it anyway. Ask it what it's doing.
+            emit(&format!(
+                "Connection dropped while loading ({e}); reconnecting to check"
+            ));
+            return Ok(recovered_outcome(device, &mut emit));
+        }
+        Err(e) => return Err(anyhow!("The Chromecast refused the stream: {e}")),
+    };
 
     let media_session_id = status
         .entries
@@ -203,7 +212,11 @@ pub fn cast_and_watch(
         }
         let msg = match dev.receive() {
             Ok(m) => m,
-            Err(e) => break CastOutcome::Failed(format!("Lost connection to the Chromecast: {e}")),
+            Err(e) => {
+                emit(&format!("Connection dropped ({e}); reconnecting to check"));
+                let (_, outcome) = recovered_outcome(device, &mut emit);
+                break outcome;
+            }
         };
         match msg {
             ChannelMessage::Heartbeat(HeartbeatResponse::Ping) => {
@@ -295,6 +308,90 @@ pub fn cast_and_watch(
     emit(&format!("Result: {outcome:?}"));
     Ok((session, outcome))
 }
+
+/// After the control connection dropped: reconnect and report what the
+/// Chromecast's media player is doing.
+fn recovered_outcome(
+    device: &CastDevice,
+    emit: &mut dyn FnMut(&str),
+) -> (CastSession, CastOutcome) {
+    use rust_cast::channels::media::PlayerState;
+    let mut session = CastSession {
+        device_name: device.name.clone(),
+        addr: device.addr.clone(),
+        port: device.port,
+        transport_id: String::new(),
+        media_session_id: 0,
+    };
+    // Give the device a moment, then ask (bounded: a stuck player may not answer).
+    std::thread::sleep(Duration::from_secs(2));
+    match query_player(device, Duration::from_secs(8)) {
+        Some(p) => {
+            session.transport_id = p.transport_id;
+            session.media_session_id = p.media_session_id;
+            emit(&format!("Chromecast (after reconnect): {}", p.state_text));
+            let outcome = match p.player_state {
+                PlayerState::Playing | PlayerState::Buffering | PlayerState::Paused => {
+                    CastOutcome::Playing
+                }
+                PlayerState::Idle => {
+                    CastOutcome::Failed(format!("The Chromecast isn't playing ({}).", p.state_text))
+                }
+            };
+            (session, outcome)
+        }
+        None => {
+            emit("No answer from the media player after reconnecting.");
+            (
+                session,
+                CastOutcome::TimedOut("unknown (connection lost; check the TV)".into()),
+            )
+        }
+    }
+}
+
+struct PlayerSnapshot {
+    transport_id: String,
+    media_session_id: i32,
+    player_state: rust_cast::channels::media::PlayerState,
+    state_text: String,
+}
+
+/// Connect fresh and read the Default Media Receiver's media status, giving
+/// up after `timeout`.
+fn query_player(device: &CastDevice, timeout: Duration) -> Option<PlayerSnapshot> {
+    let (addr, port) = (device.addr.clone(), device.port);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let dev = rust_cast::CastDevice::connect_without_host_verification(addr, port).ok()?;
+            dev.connection.connect("receiver-0").ok()?;
+            let status = dev.receiver.get_status().ok()?;
+            let app = status
+                .applications
+                .iter()
+                .find(|a| a.app_id == DEFAULT_MEDIA_RECEIVER_ID)?;
+            let transport_id = app.transport_id.clone();
+            dev.connection.connect(transport_id.clone()).ok()?;
+            let media = dev.media.get_status(transport_id.clone(), None).ok()?;
+            let e = media.entries.into_iter().next()?;
+            let mut state_text = e.player_state.to_string();
+            if let Some(r) = e.idle_reason {
+                state_text.push_str(&format!(", reason {r:?}"));
+            }
+            Some(PlayerSnapshot {
+                transport_id,
+                media_session_id: e.media_session_id,
+                player_state: e.player_state,
+                state_text,
+            })
+        })();
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+const DEFAULT_MEDIA_RECEIVER_ID: &str = "CC1AD845";
 
 /// Short explanation for the receiver's detailed error codes that IPTV
 /// streams typically hit.

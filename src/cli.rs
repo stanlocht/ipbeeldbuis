@@ -239,7 +239,7 @@ fn cast(args: CastArgs) -> Result<()> {
     };
 
     say(format!("Channel   {name}"), &mut log);
-    let kind = if args.no_probe {
+    let (kind, cast_url) = if args.no_probe {
         // Don't open the stream ourselves: some providers allow only one
         // connection at a time, and our check could take the Chromecast's.
         let kind = cast_probe::sniff(b"", None, &url);
@@ -250,14 +250,14 @@ fn cast(args: CastArgs) -> Result<()> {
             ),
             &mut log,
         );
-        kind
+        (kind, url.clone())
     } else {
         println!("Checking the stream from this computer…");
         let probe = cast_probe::probe(&url);
         for line in probe.report(&redactor) {
             say(line, &mut log);
         }
-        probe.kind()
+        (probe.kind(), probe.cast_url().to_string())
     };
     if args.probe_only {
         cache::append_cast_log(&log);
@@ -288,7 +288,7 @@ fn cast(args: CastArgs) -> Result<()> {
 
     let result = chromecast::cast_and_watch(
         device,
-        &url,
+        &cast_url,
         &name,
         kind,
         std::time::Duration::from_secs(args.timeout),

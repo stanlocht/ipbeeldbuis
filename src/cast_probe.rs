@@ -70,6 +70,8 @@ pub struct Probe {
     pub url: String,
     pub final_url: String,
     pub status: Option<u16>,
+    /// Redirect steps before `final_url`.
+    pub redirects: Vec<Hop>,
     pub content_type: Option<String>,
     /// `Access-Control-Allow-Origin` on the stream / playlist.
     pub cors: Option<String>,
@@ -99,11 +101,21 @@ fn client() -> Option<reqwest::blocking::Client> {
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
         .user_agent(CHROMECAST_UA)
+        // Follow redirects ourselves, to see each step's CORS header.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()
 }
 
+/// One redirect step: HTTP status and its Access-Control-Allow-Origin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hop {
+    pub status: u16,
+    pub cors: Option<String>,
+}
+
 struct Fetched {
+    redirects: Vec<Hop>,
     final_url: String,
     status: u16,
     content_type: Option<String>,
@@ -117,11 +129,36 @@ fn fetch_head(
     url: &str,
     limit: usize,
 ) -> Result<Fetched, String> {
-    let resp = client
-        .get(url)
-        .header("Origin", ORIGIN)
-        .send()
-        .map_err(|e| describe(&e))?;
+    let mut current = url.to_string();
+    let mut redirects = Vec::new();
+    let resp = loop {
+        let resp = client
+            .get(&current)
+            .header("Origin", ORIGIN)
+            .send()
+            .map_err(|e| describe(&e))?;
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok());
+        match location {
+            Some(loc) if resp.status().is_redirection() => {
+                if redirects.len() >= 10 {
+                    return Err("too many redirects".into());
+                }
+                redirects.push(Hop {
+                    status: resp.status().as_u16(),
+                    cors: resp
+                        .headers()
+                        .get("access-control-allow-origin")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                });
+                current = join(&current, loc).ok_or("invalid redirect")?;
+            }
+            _ => break resp,
+        }
+    };
     let header = |name: &str| {
         resp.headers()
             .get(name)
@@ -137,6 +174,7 @@ fn fetch_head(
     // still leaves enough to sniff.
     let _ = resp.take(limit as u64).read_to_end(&mut head);
     Ok(Fetched {
+        redirects,
         final_url,
         status,
         content_type,
@@ -180,6 +218,7 @@ pub fn probe(url: &str) -> Probe {
         }
     };
     p.final_url = f.final_url.clone();
+    p.redirects = f.redirects.clone();
     p.status = Some(f.status);
     p.content_type = f.content_type.clone();
     p.cors = f.cors.clone();
@@ -327,6 +366,23 @@ impl Probe {
         self.kind.unwrap_or(StreamKind::Unknown)
     }
 
+    /// For HLS the Chromecast's player needs CORS on every redirect step,
+    /// not just the final response. Many IPTV providers redirect from their
+    /// domain to a tokenised address on another server without it.
+    pub fn redirect_lacks_cors(&self) -> bool {
+        self.kind() == StreamKind::Hls && self.redirects.iter().any(|h| h.cors.is_none())
+    }
+
+    /// The address to give the Chromecast: the redirected one when a
+    /// redirect step would be blocked, otherwise the original.
+    pub fn cast_url(&self) -> &str {
+        if self.redirect_lacks_cors() {
+            &self.final_url
+        } else {
+            &self.url
+        }
+    }
+
     pub fn verdict(&self) -> Verdict {
         if let Some(e) = &self.error {
             return Verdict::LikelyFails(format!(
@@ -387,7 +443,19 @@ impl Probe {
     pub fn report(&self, r: &Redactor) -> Vec<String> {
         let mut out = vec![format!("Stream    {}", r.url(&self.url))];
         if self.final_url != self.url {
+            let steps: Vec<String> = self
+                .redirects
+                .iter()
+                .map(|h| {
+                    format!(
+                        "HTTP {}, CORS {}",
+                        h.status,
+                        h.cors.as_deref().unwrap_or("none")
+                    )
+                })
+                .collect();
             out.push(format!("Redirect  {}", r.url(&self.final_url)));
+            out.push(format!("          via {}", steps.join(" → ")));
         }
         if let Some(e) = &self.error {
             out.push(format!("Error     {}", r.text(e)));
@@ -428,6 +496,13 @@ impl Probe {
             if let Some(e) = &h.error {
                 out.push(format!("HLS error {}", r.text(e)));
             }
+        }
+        if self.redirect_lacks_cors() {
+            out.push(
+                "Fix       the redirect has no CORS header, which blocks the Chromecast; \
+                 casting the redirected address instead"
+                    .into(),
+            );
         }
         out.push(format!(
             "Verdict   {}",
@@ -548,6 +623,39 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.verdict(), Verdict::Ok);
+    }
+
+    #[test]
+    fn hls_redirect_without_cors_casts_the_redirected_url() {
+        let p = Probe {
+            url: "http://provider/live/u/p/1.m3u8".into(),
+            final_url: "http://1.2.3.4/live/play/token/1".into(),
+            redirects: vec![Hop {
+                status: 302,
+                cors: None,
+            }],
+            status: Some(200),
+            kind: Some(StreamKind::Hls),
+            ..Default::default()
+        };
+        assert!(p.redirect_lacks_cors());
+        assert_eq!(p.cast_url(), "http://1.2.3.4/live/play/token/1");
+    }
+
+    #[test]
+    fn redirect_with_cors_keeps_original_url() {
+        let p = Probe {
+            url: "http://a/x.m3u8".into(),
+            final_url: "http://b/x.m3u8".into(),
+            redirects: vec![Hop {
+                status: 302,
+                cors: Some("*".into()),
+            }],
+            status: Some(200),
+            kind: Some(StreamKind::Hls),
+            ..Default::default()
+        };
+        assert_eq!(p.cast_url(), "http://a/x.m3u8");
     }
 
     #[test]
