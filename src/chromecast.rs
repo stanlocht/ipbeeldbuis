@@ -131,20 +131,25 @@ impl Conn {
         })
     }
 
-    /// Next message from the device (buffered ones first), parsed.
-    fn receive(&self) -> Result<ChannelMessage, rust_cast::errors::Error> {
+    /// Next message from the device (buffered ones first). The outer error
+    /// means the connection failed; the inner one that a message couldn't be
+    /// parsed (which must not end the cast).
+    fn receive(
+        &self,
+    ) -> Result<Result<ChannelMessage, rust_cast::errors::Error>, rust_cast::errors::Error> {
         let msg = self.mm.receive()?;
-        Ok(if self.connection.can_handle(&msg) {
-            ChannelMessage::Connection(self.connection.parse(&msg)?)
+        let parsed = if self.connection.can_handle(&msg) {
+            self.connection.parse(&msg).map(ChannelMessage::Connection)
         } else if self.heartbeat.can_handle(&msg) {
-            ChannelMessage::Heartbeat(self.heartbeat.parse(&msg)?)
+            self.heartbeat.parse(&msg).map(ChannelMessage::Heartbeat)
         } else if self.media.can_handle(&msg) {
-            ChannelMessage::Media(self.media.parse(&msg)?)
+            self.media.parse(&msg).map(ChannelMessage::Media)
         } else if self.receiver.can_handle(&msg) {
-            ChannelMessage::Receiver(self.receiver.parse(&msg)?)
+            self.receiver.parse(&msg).map(ChannelMessage::Receiver)
         } else {
-            ChannelMessage::Raw(msg)
-        })
+            Ok(ChannelMessage::Raw(msg))
+        };
+        Ok(parsed)
     }
 
     /// Send a LOAD request and return its request id, without waiting.
@@ -170,7 +175,8 @@ impl Conn {
                 "contentId": url,
                 "streamType": stream_type,
                 "contentType": kind.content_type(),
-                "metadata": { "metadataType": 0, "title": title },
+                // rust_cast can't parse status echoes without `images`.
+                "metadata": { "metadataType": 0, "title": title, "images": [] },
             },
             "autoplay": true,
             "currentTime": 0,
@@ -269,7 +275,11 @@ pub fn cast_and_watch(
             break CastOutcome::TimedOut(last_state.clone());
         }
         let msg = match dev.receive() {
-            Ok(m) => m,
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => {
+                emit(&format!("(skipped a message that couldn't be read: {e})"));
+                continue;
+            }
             Err(e) => {
                 emit(&format!("Connection dropped ({e}); reconnecting to check"));
                 let (recovered, outcome) = recovered_outcome(device, &mut emit);
