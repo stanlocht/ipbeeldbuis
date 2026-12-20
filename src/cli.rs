@@ -67,8 +67,12 @@ pub struct CastArgs {
     #[arg(short, long)]
     pub device: Option<String>,
     /// Only check the stream, don't cast.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_probe")]
     pub probe_only: bool,
+    /// Cast without checking the stream first (the check opens the stream,
+    /// which can use up a provider's one-connection limit).
+    #[arg(long)]
+    pub no_probe: bool,
     /// Seconds to wait for the Chromecast to start playing.
     #[arg(long, default_value_t = 30)]
     pub timeout: u64,
@@ -235,11 +239,26 @@ fn cast(args: CastArgs) -> Result<()> {
     };
 
     say(format!("Channel   {name}"), &mut log);
-    println!("Checking the stream from this computer…");
-    let probe = cast_probe::probe(&url);
-    for line in probe.report(&redactor) {
-        say(line, &mut log);
-    }
+    let kind = if args.no_probe {
+        // Don't open the stream ourselves: some providers allow only one
+        // connection at a time, and our check could take the Chromecast's.
+        let kind = cast_probe::sniff(b"", None, &url);
+        say(
+            format!(
+                "Format    {} (from the URL; stream not checked)",
+                kind.label()
+            ),
+            &mut log,
+        );
+        kind
+    } else {
+        println!("Checking the stream from this computer…");
+        let probe = cast_probe::probe(&url);
+        for line in probe.report(&redactor) {
+            say(line, &mut log);
+        }
+        probe.kind()
+    };
     if args.probe_only {
         cache::append_cast_log(&log);
         return Ok(());
@@ -271,7 +290,7 @@ fn cast(args: CastArgs) -> Result<()> {
         device,
         &url,
         &name,
-        probe.kind(),
+        kind,
         std::time::Duration::from_secs(args.timeout),
         args.verbose,
         &mut |line| {
@@ -544,6 +563,7 @@ mod tests {
             vec!["ipbeeldbuis", "playlist", "refresh"],
             vec!["ipbeeldbuis", "info"],
             vec!["ipbeeldbuis", "cast", "NPO 1", "--probe-only"],
+            vec!["ipbeeldbuis", "cast", "NPO 1", "--no-probe", "-v"],
             vec!["ipbeeldbuis", "cast", "http://h/x.m3u8", "-d", "living"],
         ] {
             assert!(Cli::try_parse_from(&args).is_ok(), "{args:?}");
